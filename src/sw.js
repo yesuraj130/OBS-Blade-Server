@@ -3,7 +3,7 @@
 // Subfolder-safe for IIS subsite deployment & root Node hosting
 // ===========================================================================
 
-const CACHE_NAME = 'obs-blade-v10';
+const CACHE_NAME = 'obs-blade-v11';
 
 const STATIC_ASSETS = [
   './',
@@ -27,7 +27,17 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(STATIC_ASSETS).catch((err) => {
+      return Promise.all(
+        STATIC_ASSETS.map((asset) =>
+          fetch(asset, { cache: 'no-cache', credentials: 'same-origin' })
+            .then((res) => {
+              if (res && res.status === 200) {
+                return cache.put(asset, res);
+              }
+            })
+            .catch(() => {})
+        )
+      ).catch((err) => {
         console.warn('[SW] Non-blocking asset precache notice:', err);
       });
     })
@@ -69,14 +79,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Network-first with cache fallback for HTML navigation requests
+  // 2. Network-first with ETag revalidation (no-cache) and cache fallback for HTML navigation requests
   if (
     event.request.mode === 'navigate' ||
     url.pathname === basePath ||
     url.pathname.endsWith('.html')
   ) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request.url, { cache: 'no-cache', credentials: 'same-origin' })
         .then((response) => {
           if (response && response.status === 200) {
             const clone = response.clone();
@@ -96,14 +106,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Network-first with cache fallback for CSS, JS, and Manifest to ensure instant updates
+  // 3. Network-first with ETag revalidation (no-cache) for CSS, JS, and Manifest to pick up IIS/server copies immediately
   if (
     url.pathname.endsWith('.css') ||
     url.pathname.endsWith('.js') ||
     url.pathname.endsWith('manifest.json')
   ) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request.url, { cache: 'no-cache', credentials: 'same-origin' })
         .then((networkResponse) => {
           if (networkResponse && networkResponse.status === 200) {
             const clone = networkResponse.clone();

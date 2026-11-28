@@ -664,6 +664,7 @@ app.use((req, res, next) => {
 
 // Serve standalone UI entry only (never expose server.js / config.js over HTTP)
 app.get(['/', '/index.html'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.resolve(__dirname, 'index.html'));
 });
 
@@ -1422,6 +1423,7 @@ app.get(['/config.js', '/server.js', '/package.json', '/server.log', '/StartServ
 
 // Fallback to standalone web UI
 app.get('*', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.resolve(__dirname, 'index.html'));
 });
 

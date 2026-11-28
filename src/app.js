@@ -242,6 +242,9 @@ const el = {
 
   // Advanced Options Controls
   toggleAdvancedOptions: document.getElementById('toggle-advanced-options'),
+  btnClearThumbCache: document.getElementById('btn-clear-thumb-cache'),
+  btnClearAllCache: document.getElementById('btn-clear-all-cache'),
+  settingsCacheStatus: document.getElementById('settings-cache-status'),
   sourcesHeaderBar: document.getElementById('sources-header-bar'),
   btnAddSource: document.getElementById('btn-add-source'),
 
@@ -1603,6 +1606,38 @@ function setupEventListeners() {
       } catch (_) {}
 
       applyAdvancedOptionsVisibility();
+    });
+  }
+
+  if (el.btnClearThumbCache) {
+    el.btnClearThumbCache.addEventListener('click', (e) => {
+      e.preventDefault();
+      clearThumbnailCacheOnly(true);
+      if (el.settingsCacheStatus) {
+        el.settingsCacheStatus.textContent = '✓ Thumbnail cache cleared. Refreshing source icons...';
+        el.settingsCacheStatus.style.display = 'block';
+        setTimeout(() => {
+          if (el.settingsCacheStatus) el.settingsCacheStatus.style.display = 'none';
+        }, 3000);
+      }
+    });
+  }
+
+  if (el.btnClearAllCache) {
+    el.btnClearAllCache.addEventListener('click', async (e) => {
+      e.preventDefault();
+      el.btnClearAllCache.disabled = true;
+      el.btnClearAllCache.textContent = 'Clearing...';
+      if (el.settingsCacheStatus) {
+        el.settingsCacheStatus.textContent = 'Clearing app & thumbnail cache and reloading...';
+        el.settingsCacheStatus.style.display = 'block';
+      }
+      clearThumbnailCacheOnly(false);
+      if (window.PWA && typeof window.PWA.clearAllCacheAndReload === 'function') {
+        await window.PWA.clearAllCacheAndReload({ clearThumbnails: true });
+      } else {
+        window.location.reload();
+      }
     });
   }
 
@@ -3496,6 +3531,31 @@ function schedulePersistedSourceThumbsFlush() {
 }
 
 window.addEventListener('pagehide', flushPersistedSourceThumbsNow);
+
+function clearThumbnailCacheOnly(shouldRefreshScene = true) {
+  thumbnailCache.clear();
+  sessionFallbackRefreshed.clear();
+  pendingFallbackThumbFetches.clear();
+  sourceBaseSizeCache.clear();
+  if (persistedThumbsFlushTimer) {
+    clearTimeout(persistedThumbsFlushTimer);
+    persistedThumbsFlushTimer = null;
+  }
+  persistedThumbsMemoryCache = null;
+  try {
+    localStorage.removeItem(SOURCE_THUMBS_STORAGE_KEY);
+  } catch (_) {}
+
+  if (shouldRefreshScene && state.obsStatus === 'connected') {
+    const target =
+      state.selectedCategoryScene === '__CURRENT__'
+        ? getCurrentTargetScene()
+        : state.selectedCategoryScene;
+    if (target && Array.isArray(state.sceneItems)) {
+      renderSourcesList(target, state.sceneItems);
+    }
+  }
+}
 
 function getPersistedSourceThumb(sourceName) {
   if (!sourceName) return '';

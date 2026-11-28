@@ -276,6 +276,27 @@
             </label>
           </div>
         </div>
+
+        <!-- Section 2: Cache & Storage -->
+        <div class="settings-section-title" style="margin-top: 18px;">Cache &amp; Storage</div>
+        <div class="settings-card">
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <span class="settings-row-label">Thumbnail Cache</span>
+              <span class="settings-row-desc">Clears saved source preview icons and reloads fresh thumbnails for the current scene.</span>
+            </div>
+            <button id="btn-clear-thumb-cache" type="button" class="settings-action-btn">Clear</button>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <span class="settings-row-label">Clear All Cache &amp; Reload</span>
+              <span class="settings-row-desc">Clears app files, Service Worker cache, and thumbnails, then reloads fresh. Keeps OBS connection &amp; settings.</span>
+            </div>
+            <button id="btn-clear-all-cache" type="button" class="settings-action-btn danger-outline">Clear All</button>
+          </div>
+        </div>
+        <div id="settings-cache-status" class="settings-cache-status" style="display: none;"></div>
       </div>
     </div>
 
@@ -1285,6 +1306,15 @@
             </button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Slim Non-Intrusive Update Banner (Option A: never interrupts live use) -->
+    <div id="pwa-update-banner" class="pwa-update-banner" hidden role="status" aria-live="polite">
+      <span class="pwa-update-text">New version available</span>
+      <div class="pwa-update-actions">
+        <button id="btn-pwa-update-reload" type="button" class="pwa-update-reload-btn">Reload</button>
+        <button id="btn-pwa-update-dismiss" type="button" class="pwa-update-dismiss-btn" aria-label="Dismiss update notice" title="Dismiss (updates on next reopen)">✕</button>
       </div>
     </div>
 

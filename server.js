@@ -2340,23 +2340,33 @@ async function startServer() {
     sendObsWithTabSwitcher(res);
   });
 
+  const staticCacheOpts = {
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('.html') || filePath.endsWith('sw.js')) {
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+    },
+  };
+
   // Direct standalone routes (/obs/ and /file-browser/) for "Open Tab ↗"
   app.get('/obs', (_req, res) => res.redirect(302, '/obs/'));
-  app.use('/obs', express.static(staticRoot));
+  app.use('/obs', express.static(staticRoot, staticCacheOpts));
   app.get('/obs/*', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(obsIndexPath);
   });
 
   if (fs.existsSync(fileBrowserDir)) {
     app.get(['/file-browser', '/files'], (req, res) => res.redirect(302, `${req.path}/`));
-    app.use('/file-browser', express.static(fileBrowserDir));
-    app.use('/files', express.static(fileBrowserDir));
+    app.use('/file-browser', express.static(fileBrowserDir, staticCacheOpts));
+    app.use('/files', express.static(fileBrowserDir, staticCacheOpts));
     app.get('/file-browser/*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(fbIndexPath);
     });
   }
 
-  app.use(express.static(staticRoot));
+  app.use(express.static(staticRoot, staticCacheOpts));
   app.get('*', (_req, res) => {
     sendObsWithTabSwitcher(res);
   });
