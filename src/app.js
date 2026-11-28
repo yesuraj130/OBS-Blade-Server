@@ -3086,11 +3086,40 @@ function isPlayableMediaSource(item) {
   return kind === 'ffmpeg_source' || kind === 'vlc_source';
 }
 
+function isBrowserSource(item) {
+  if (!item) return false;
+  const kind = (item?.inputKind || '').toLowerCase();
+  return kind === 'browser_source' || kind.includes('browser');
+}
+
+async function refreshBrowserSource(sourceName) {
+  if (!sourceName || state.obsStatus !== 'connected') return;
+  try {
+    await state.obs.call('PressInputPropertiesButton', {
+      inputName: sourceName,
+      propertyName: 'refreshnocache',
+    });
+    thumbnailCache.delete(sourceName);
+  } catch (err) {
+    console.warn('[OBS Client] Refresh browser source failed:', err);
+  }
+}
+
 function openSourceContextMenu(x, y, sceneName, item) {
   const isMedia = isMediaSource(item);
   const isText = isTextSource(item);
   const isPlayable = isPlayableMediaSource(item);
+  const isBrowser = isBrowserSource(item);
   const menuItems = [];
+
+  // Refresh Browser Source: Available on browser sources
+  if (isBrowser) {
+    menuItems.push({
+      label: 'Refresh Browser',
+      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+      onClick: () => refreshBrowserSource(item.sourceName),
+    });
+  }
 
   // Quick Text / Lower-Third Editor: Controlled by Edit Media / Text toggle
   if (isText && state.enableEditMediaText) {
