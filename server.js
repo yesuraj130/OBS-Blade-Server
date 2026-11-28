@@ -100,52 +100,59 @@ const FFMPEG_BIN = detectFfmpegBinary();
 
 const THUMB_CACHE_MAX_ITEMS = 300;
 const THUMB_CACHE_MAX_BYTES = 5 * 1024 * 1024;
+const PREVIEW_CACHE_MAX_ITEMS = 60;
+const PREVIEW_CACHE_MAX_BYTES = 15 * 1024 * 1024;
 const RTSP_THUMB_TTL_MS = 30 * 1000;
 const FFMPEG_MAX_CONCURRENT = 2;
 const FFMPEG_MAX_QUEUE = 30;
-const FFMPEG_MAX_OUTPUT_BYTES = 1024 * 1024;
+const FFMPEG_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 
-const thumbCache = new Map();
-let thumbCacheBytes = 0;
+function createThumbLruCache(maxItems, maxBytes) {
+  const map = new Map();
+  let totalBytes = 0;
+  return {
+    get(key) {
+      const entry = map.get(key);
+      if (!entry) return null;
+      if (entry.expiresAt && Date.now() > entry.expiresAt) {
+        map.delete(key);
+        totalBytes = Math.max(0, totalBytes - entry.buffer.length);
+        return null;
+      }
+      map.delete(key);
+      map.set(key, entry);
+      return entry.buffer;
+    },
+    set(key, buffer, ttlMs = 0) {
+      if (!buffer || !buffer.length || buffer.length > FFMPEG_MAX_OUTPUT_BYTES) return;
+      const existing = map.get(key);
+      if (existing) {
+        map.delete(key);
+        totalBytes = Math.max(0, totalBytes - existing.buffer.length);
+      }
+      map.set(key, {
+        buffer,
+        createdAt: Date.now(),
+        expiresAt: ttlMs > 0 ? Date.now() + ttlMs : 0,
+      });
+      totalBytes += buffer.length;
+
+      while (map.size > maxItems || totalBytes > maxBytes) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = map.get(oldestKey);
+        map.delete(oldestKey);
+        if (oldest) totalBytes = Math.max(0, totalBytes - oldest.buffer.length);
+      }
+    },
+  };
+}
+
+const thumbCache = createThumbLruCache(THUMB_CACHE_MAX_ITEMS, THUMB_CACHE_MAX_BYTES);
+const previewCache = createThumbLruCache(PREVIEW_CACHE_MAX_ITEMS, PREVIEW_CACHE_MAX_BYTES);
 const pendingThumbJobs = new Map();
 const ffmpegQueue = [];
 let ffmpegActiveCount = 0;
-
-function getCachedThumb(key) {
-  const entry = thumbCache.get(key);
-  if (!entry) return null;
-  if (entry.expiresAt && Date.now() > entry.expiresAt) {
-    thumbCache.delete(key);
-    thumbCacheBytes = Math.max(0, thumbCacheBytes - entry.buffer.length);
-    return null;
-  }
-  thumbCache.delete(key);
-  thumbCache.set(key, entry);
-  return entry.buffer;
-}
-
-function setCachedThumb(key, buffer, ttlMs = 0) {
-  if (!buffer || !buffer.length || buffer.length > FFMPEG_MAX_OUTPUT_BYTES) return;
-  const existing = thumbCache.get(key);
-  if (existing) {
-    thumbCache.delete(key);
-    thumbCacheBytes = Math.max(0, thumbCacheBytes - existing.buffer.length);
-  }
-  thumbCache.set(key, {
-    buffer,
-    createdAt: Date.now(),
-    expiresAt: ttlMs > 0 ? Date.now() + ttlMs : 0,
-  });
-  thumbCacheBytes += buffer.length;
-
-  while (thumbCache.size > THUMB_CACHE_MAX_ITEMS || thumbCacheBytes > THUMB_CACHE_MAX_BYTES) {
-    const oldestKey = thumbCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    const oldest = thumbCache.get(oldestKey);
-    thumbCache.delete(oldestKey);
-    if (oldest) thumbCacheBytes = Math.max(0, thumbCacheBytes - oldest.buffer.length);
-  }
-}
 
 function makeThumbError(message, code) {
   const err = new Error(message);
@@ -209,7 +216,7 @@ function runFfmpegQueued(taskFn, signal) {
   });
 }
 
-function runFfmpegFrameCapture(args, timeoutMs, signal) {
+function runFfmpegFrameCapture(args, timeoutMs, signal, inputBuffer = null) {
   return new Promise((resolve, reject) => {
     if (!FFMPEG_BIN) return reject(makeThumbError('FFmpeg is not available on this server', 'ENOFFMPEG'));
     if (signal?.aborted) return reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
@@ -217,8 +224,12 @@ function runFfmpegFrameCapture(args, timeoutMs, signal) {
     const proc = spawn(FFMPEG_BIN, args, {
       shell: false,
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: [inputBuffer ? 'pipe' : 'ignore', 'pipe', 'ignore'],
     });
+    if (inputBuffer && proc.stdin) {
+      proc.stdin.on('error', () => {});
+      proc.stdin.end(inputBuffer);
+    }
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
@@ -307,8 +318,8 @@ function createRequestAbortSignal(req, res) {
   };
 }
 
-function getOrGenerateThumbnail(cacheKey, ttlMs, generatorFn, reqSignal) {
-  const cached = getCachedThumb(cacheKey);
+function getOrGenerateThumbnail(cacheKey, ttlMs, generatorFn, reqSignal, cacheStore = thumbCache) {
+  const cached = cacheStore.get(cacheKey);
   if (cached) return Promise.resolve(cached);
   if (reqSignal?.aborted) {
     return Promise.reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
@@ -319,7 +330,7 @@ function getOrGenerateThumbnail(cacheKey, ttlMs, generatorFn, reqSignal) {
     const controller = new AbortController();
     const promise = runFfmpegQueued((sig) => generatorFn(sig), controller.signal)
       .then((buf) => {
-        setCachedThumb(cacheKey, buf, ttlMs);
+        cacheStore.set(cacheKey, buf, ttlMs);
         return buf;
       })
       .finally(() => {
@@ -364,13 +375,32 @@ function getOrGenerateThumbnail(cacheKey, ttlMs, generatorFn, reqSignal) {
   });
 }
 
-async function generateFileVideoThumbnail(resolvedPath, width, signal) {
-  const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease`;
+function buildThumbScaleFilter(width, isPreview) {
+  if (isPreview) {
+    return "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,format=yuvj420p";
+  }
+  return `scale=${width}:-2:force_original_aspect_ratio=decrease,format=yuvj420p`;
+}
+
+async function downscaleJpegBuffer(jpegBuf, width, signal) {
+  const scaleFilter = buildThumbScaleFilter(width, false);
+  const args = [
+    '-hide_banner', '-loglevel', 'error',
+    '-i', 'pipe:0',
+    '-frames:v', '1', '-vf', scaleFilter,
+    '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+  ];
+  return await runFfmpegFrameCapture(args, 2000, signal, jpegBuf);
+}
+
+async function generateFileVideoThumbnail(resolvedPath, width, signal, isPreview = false) {
+  const scaleFilter = buildThumbScaleFilter(width, isPreview);
+  const qv = isPreview ? '4' : '5';
   const seekArgs = [
     '-hide_banner', '-loglevel', 'error',
     '-ss', '1', '-i', resolvedPath,
     '-frames:v', '1', '-vf', scaleFilter,
-    '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+    '-q:v', qv, '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
   ];
   try {
     return await runFfmpegFrameCapture(seekArgs, 2500, signal);
@@ -382,31 +412,33 @@ async function generateFileVideoThumbnail(resolvedPath, width, signal) {
       '-hide_banner', '-loglevel', 'error',
       '-i', resolvedPath,
       '-frames:v', '1', '-vf', scaleFilter,
-      '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+      '-q:v', qv, '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
     ];
     return await runFfmpegFrameCapture(startArgs, 2500, signal);
   }
 }
 
-async function generateFileImageThumbnail(resolvedPath, width, signal) {
-  const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease,format=yuvj420p`;
+async function generateFileImageThumbnail(resolvedPath, width, signal, isPreview = false) {
+  const scaleFilter = buildThumbScaleFilter(width, isPreview);
+  const qv = isPreview ? '4' : '5';
   const args = [
     '-hide_banner', '-loglevel', 'error',
     '-i', resolvedPath,
     '-frames:v', '1', '-vf', scaleFilter,
-    '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+    '-q:v', qv, '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
   ];
   return await runFfmpegFrameCapture(args, 2500, signal);
 }
 
-async function generateRtspThumbnail(rtspUrl, width, signal) {
-  const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease`;
+async function generateRtspThumbnail(rtspUrl, width, signal, isPreview = false) {
+  const scaleFilter = buildThumbScaleFilter(width, isPreview);
+  const qv = isPreview ? '4' : '5';
   const buildArgs = (transport) => [
     '-hide_banner', '-loglevel', 'error',
     '-rtsp_transport', transport,
     '-i', rtspUrl,
     '-frames:v', '1', '-vf', scaleFilter,
-    '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+    '-q:v', qv, '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
   ];
   try {
     return await runFfmpegFrameCapture(buildArgs('tcp'), 4000, signal);
@@ -416,6 +448,38 @@ async function generateRtspThumbnail(rtspUrl, width, signal) {
     }
     return await runFfmpegFrameCapture(buildArgs('udp'), 4000, signal);
   }
+}
+
+async function resolveDualOrSingleFrame({
+  isPreview,
+  isDual,
+  thumbKey,
+  previewKey,
+  ttlMs,
+  width,
+  generateThumbFn,
+  generatePreviewFn,
+  signal,
+}) {
+  if (isPreview) {
+    return await getOrGenerateThumbnail(previewKey, ttlMs, generatePreviewFn, signal, previewCache);
+  }
+  const cachedThumb = thumbCache.get(thumbKey);
+  if (cachedThumb) return cachedThumb;
+
+  if (isDual) {
+    const previewBuf = await getOrGenerateThumbnail(previewKey, ttlMs, generatePreviewFn, signal, previewCache);
+    if (signal?.aborted) throw makeThumbError('Thumbnail request aborted', 'ABORTED');
+    return await getOrGenerateThumbnail(
+      thumbKey,
+      ttlMs,
+      (sig) => downscaleJpegBuffer(previewBuf, width, sig),
+      signal,
+      thumbCache
+    );
+  }
+
+  return await getOrGenerateThumbnail(thumbKey, ttlMs, generateThumbFn, signal, thumbCache);
 }
 
 function getConfiguredDeletePassword() {
@@ -1415,16 +1479,28 @@ async function startServer() {
         return res.status(404).json({ error: 'File not found' });
       }
       const width = normalizeThumbWidth(req.query.w || req.query.width);
-      const cacheKey = `file:${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}|w=${width}`;
-      const buf = await getOrGenerateThumbnail(
-        cacheKey,
-        0,
-        (sig) =>
+      const isPreview = String(req.query.mode || '').toLowerCase() === 'preview';
+      const isDual = !isPreview && (req.query.dual === '1' || req.query.dual === 'true');
+      const fileSig = `${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}`;
+      const thumbKey = `file:${fileSig}|w=${width}`;
+      const previewKey = `preview:file:${fileSig}`;
+      const buf = await resolveDualOrSingleFrame({
+        isPreview,
+        isDual,
+        thumbKey,
+        previewKey,
+        ttlMs: 0,
+        width,
+        generateThumbFn: (sig) =>
           isImage
-            ? generateFileImageThumbnail(resolvedPath, width, sig)
-            : generateFileVideoThumbnail(resolvedPath, width, sig),
-        abortCtx.signal
-      );
+            ? generateFileImageThumbnail(resolvedPath, width, sig, false)
+            : generateFileVideoThumbnail(resolvedPath, width, sig, false),
+        generatePreviewFn: (sig) =>
+          isImage
+            ? generateFileImageThumbnail(resolvedPath, 1280, sig, true)
+            : generateFileVideoThumbnail(resolvedPath, 1280, sig, true),
+        signal: abortCtx.signal,
+      });
       if (abortCtx.signal.aborted || res.writableEnded) return;
       res.set({
         'Content-Type': 'image/jpeg',
@@ -1448,6 +1524,8 @@ async function startServer() {
       return res.status(503).json({ error: 'FFmpeg is not available on this server' });
     }
     const width = normalizeThumbWidth(req.body?.width || req.body?.w);
+    const isPreview = String(req.body?.mode || '').toLowerCase() === 'preview';
+    const isDual = !isPreview && (req.body?.dual === true || req.body?.dual === '1');
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     const rawPath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
     const abortCtx = createRequestAbortSignal(req, res);
@@ -1459,13 +1537,19 @@ async function startServer() {
         }
         try {
           const urlHash = crypto.createHash('sha256').update(rawUrl).digest('hex');
-          const cacheKey = `rtsp:${urlHash}|w=${width}`;
-          const buf = await getOrGenerateThumbnail(
-            cacheKey,
-            RTSP_THUMB_TTL_MS,
-            (sig) => generateRtspThumbnail(rawUrl, width, sig),
-            abortCtx.signal
-          );
+          const thumbKey = `rtsp:${urlHash}|w=${width}`;
+          const previewKey = `preview:rtsp:${urlHash}`;
+          const buf = await resolveDualOrSingleFrame({
+            isPreview,
+            isDual,
+            thumbKey,
+            previewKey,
+            ttlMs: RTSP_THUMB_TTL_MS,
+            width,
+            generateThumbFn: (sig) => generateRtspThumbnail(rawUrl, width, sig, false),
+            generatePreviewFn: (sig) => generateRtspThumbnail(rawUrl, 1280, sig, true),
+            signal: abortCtx.signal,
+          });
           if (abortCtx.signal.aborted || res.writableEnded) return;
           res.set({
             'Content-Type': 'image/jpeg',
@@ -1500,16 +1584,26 @@ async function startServer() {
           if (!st.isFile()) {
             return res.status(404).json({ error: 'File not found' });
           }
-          const cacheKey = `file:${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}|w=${width}`;
-          const buf = await getOrGenerateThumbnail(
-            cacheKey,
-            0,
-            (sig) =>
+          const fileSig = `${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}`;
+          const thumbKey = `file:${fileSig}|w=${width}`;
+          const previewKey = `preview:file:${fileSig}`;
+          const buf = await resolveDualOrSingleFrame({
+            isPreview,
+            isDual,
+            thumbKey,
+            previewKey,
+            ttlMs: 0,
+            width,
+            generateThumbFn: (sig) =>
               isImage
-                ? generateFileImageThumbnail(resolvedPath, width, sig)
-                : generateFileVideoThumbnail(resolvedPath, width, sig),
-            abortCtx.signal
-          );
+                ? generateFileImageThumbnail(resolvedPath, width, sig, false)
+                : generateFileVideoThumbnail(resolvedPath, width, sig, false),
+            generatePreviewFn: (sig) =>
+              isImage
+                ? generateFileImageThumbnail(resolvedPath, 1280, sig, true)
+                : generateFileVideoThumbnail(resolvedPath, 1280, sig, true),
+            signal: abortCtx.signal,
+          });
           if (abortCtx.signal.aborted || res.writableEnded) return;
           res.set({
             'Content-Type': 'image/jpeg',

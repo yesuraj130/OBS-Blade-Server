@@ -3773,7 +3773,7 @@ function blobToThumbDataUrl(blob, maxWidth = 96) {
   });
 }
 
-function captureBrowserVideoThumbnail(filePath) {
+function captureBrowserVideoThumbnail(filePath, maxWidth = 96, maxHeight = 0) {
   return new Promise((resolve) => {
     if (!filePath || typeof filePath !== 'string') return resolve('');
     const video = document.createElement('video');
@@ -3819,7 +3819,10 @@ function captureBrowserVideoThumbnail(filePath) {
         const vw = video.videoWidth || 0;
         const vh = video.videoHeight || 0;
         if (!vw || !vh) return cleanup('');
-        const scale = Math.min(1, 96 / vw);
+        let scale = Math.min(1, maxWidth / vw);
+        if (maxHeight > 0) {
+          scale = Math.min(scale, maxHeight / vh);
+        }
         const w = Math.max(1, Math.round(vw * scale));
         const h = Math.max(1, Math.round(vh * scale));
         const canvas = document.createElement('canvas');
@@ -3828,7 +3831,7 @@ function captureBrowserVideoThumbnail(filePath) {
         const ctx = canvas.getContext('2d');
         if (!ctx) return cleanup('');
         ctx.drawImage(video, 0, 0, w, h);
-        cleanup(canvas.toDataURL('image/jpeg', 0.8));
+        cleanup(canvas.toDataURL('image/jpeg', maxWidth > 200 ? 0.85 : 0.8));
       } catch (_) {
         cleanup('');
       }
@@ -3985,7 +3988,7 @@ function fetchFallbackVideoOrRtspThumbnail(sourceName) {
         const res = await fetch(getFileServerApiUrl('/api/fs/thumbnail'), {
           method: 'POST',
           headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: rtspUrl, width: 160 }),
+          body: JSON.stringify({ url: rtspUrl, width: 160, dual: true }),
         });
         if (!res.ok) return '';
         const blob = await res.blob();
@@ -3997,7 +4000,7 @@ function fetchFallbackVideoOrRtspThumbnail(sourceName) {
         const canUseFfmpegThumb = fileServerFfmpegAvailable && (!isImgFile || isServerThumbImagePath(localFile));
         if (canUseFfmpegThumb) {
           const res = await fetch(
-            getFileServerApiUrl(`/api/fs/thumbnail?path=${encodeURIComponent(localFile)}&w=160`),
+            getFileServerApiUrl(`/api/fs/thumbnail?path=${encodeURIComponent(localFile)}&w=160&dual=1`),
             { headers }
           );
           if (res.ok) {
@@ -4030,6 +4033,66 @@ function fetchFallbackVideoOrRtspThumbnail(sourceName) {
 
   pendingFallbackThumbFetches.set(sourceName, job);
   return job;
+}
+
+async function fetchFallbackFullPreview(sourceName) {
+  if (!sourceName) return null;
+  try {
+    const settingsRes = await state.obs.call('GetInputSettings', { inputName: sourceName });
+    const { rtspUrl, localFile } = extractMediaTargetFromObsSettings(settingsRes?.inputSettings);
+    const filePw = getFileServerPassword();
+    const headers = filePw ? { Authorization: `Bearer ${filePw}` } : {};
+
+    if (rtspUrl) {
+      if (!fileServerFfmpegAvailable) return null;
+      const res = await fetch(getFileServerApiUrl('/api/fs/thumbnail'), {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: rtspUrl, mode: 'preview' }),
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || !blob.size) return null;
+      return { url: URL.createObjectURL(blob), isObjectUrl: true, sourceKind: 'rtsp', blob };
+    }
+
+    if (localFile) {
+      const isImgFile = isLocalImageFilePath(localFile);
+      const canUseFfmpegPreview = fileServerFfmpegAvailable && (!isImgFile || isServerThumbImagePath(localFile));
+      if (canUseFfmpegPreview) {
+        const res = await fetch(
+          getFileServerApiUrl(`/api/fs/thumbnail?path=${encodeURIComponent(localFile)}&mode=preview`),
+          { headers }
+        );
+        if (res.ok) {
+          const blob = await res.blob();
+          if (blob && blob.size) {
+            return { url: URL.createObjectURL(blob), isObjectUrl: true, sourceKind: isImgFile ? 'image' : 'video', blob };
+          }
+        }
+      }
+      if (isImgFile) {
+        const res = await fetch(
+          getFileServerApiUrl(`/api/fs/preview?path=${encodeURIComponent(localFile)}`),
+          { headers }
+        );
+        if (res.ok) {
+          const blob = await res.blob();
+          if (blob && blob.size) {
+            return { url: URL.createObjectURL(blob), isObjectUrl: true, sourceKind: 'image', blob };
+          }
+        }
+        return null;
+      }
+      const dataUrl = await captureBrowserVideoThumbnail(localFile, 1280, 720);
+      if (dataUrl) {
+        return { url: dataUrl, isObjectUrl: false, sourceKind: 'video', blob: null };
+      }
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function applyThumbToSourceRows(sourceName, dataUrl) {
@@ -4859,7 +4922,10 @@ async function runFullPreviewAutoRefreshLoop() {
     ) {
       const frameStart = performance.now();
       try {
-        await fetchFullPreviewFrame(activePreviewTarget.item.sourceName, /* isSilentAuto */ true);
+        await fetchFullPreviewFrame(activePreviewTarget.item.sourceName, {
+          isSilentAuto: true,
+          allowFallback: false,
+        });
       } catch (err) {
         // Silently continue
       }
@@ -4877,6 +4943,38 @@ async function runFullPreviewAutoRefreshLoop() {
 
 // Full Preview Modal State & Controls
 let activePreviewTarget = null; // { item, sceneName }
+let activeFullPreviewObjectUrl = null;
+
+function revokeActiveFullPreviewObjectUrl() {
+  if (activeFullPreviewObjectUrl) {
+    try {
+      URL.revokeObjectURL(activeFullPreviewObjectUrl);
+    } catch (_) {}
+    activeFullPreviewObjectUrl = null;
+  }
+}
+
+function setFullPreviewImageSrc(src, isObjectUrl = false) {
+  revokeActiveFullPreviewObjectUrl();
+  if (isObjectUrl && src) {
+    activeFullPreviewObjectUrl = src;
+  }
+  if (!el.fullPreviewImg) return;
+  if (src) {
+    el.fullPreviewImg.src = src;
+    el.fullPreviewImg.style.display = 'block';
+  } else {
+    el.fullPreviewImg.removeAttribute('src');
+    el.fullPreviewImg.style.display = 'none';
+  }
+}
+
+function setFullPreviewFallbackStyle(isFallback) {
+  const viewport = el.modalFullPreview?.querySelector('.full-preview-viewport-container');
+  const badge = el.modalFullPreview?.querySelector('.full-preview-live-badge');
+  if (viewport) viewport.classList.toggle('is-fallback', Boolean(isFallback));
+  if (badge) badge.classList.toggle('is-fallback', Boolean(isFallback));
+}
 
 async function openSourceFullPreview(item, sceneName) {
   if (!item || !item.sourceName) return;
@@ -4906,9 +5004,11 @@ async function openSourceFullPreview(item, sceneName) {
     el.fullPreviewResHint.textContent = isScene ? 'Scene Program' : (item.inputKind || 'Source Preview');
   }
 
+  setFullPreviewFallbackStyle(false);
+
   // Audio-only source handling
   if (!isScene && category === 'audio') {
-    if (el.fullPreviewImg) el.fullPreviewImg.style.display = 'none';
+    setFullPreviewImageSrc(null);
     if (el.fullPreviewLoading) el.fullPreviewLoading.style.display = 'none';
     if (el.fullPreviewFallback) {
       el.fullPreviewFallback.style.display = 'flex';
@@ -4927,36 +5027,112 @@ async function openSourceFullPreview(item, sceneName) {
   if (el.fullPreviewFallback) el.fullPreviewFallback.style.display = 'none';
   if (el.fullPreviewStatusText) el.fullPreviewStatusText.textContent = 'LATEST FRAME';
 
-  // Check if we have a recent thumbnail to immediately display
+  // Immediately show stretched icon placeholder if available, then replace when full frame arrives
   const cached = thumbnailCache.get(item.sourceName);
-  if (cached && cached.dataUrl) {
-    el.fullPreviewImg.src = cached.dataUrl;
-    el.fullPreviewImg.style.display = 'block';
+  const persistedThumb = !isScene ? getPersistedSourceThumb(item.sourceName) : '';
+  const placeholderThumb = (cached && cached.dataUrl) || persistedThumb || '';
+  if (placeholderThumb) {
+    setFullPreviewImageSrc(placeholderThumb, false);
   } else {
-    el.fullPreviewImg.style.display = 'none';
+    setFullPreviewImageSrc(null);
   }
 
   if (el.fullPreviewLoading) el.fullPreviewLoading.style.display = 'flex';
   if (el.modalFullPreview) el.modalFullPreview.classList.add('open');
 
-  await fetchFullPreviewFrame(item.sourceName);
+  await fetchFullPreviewFrame(item.sourceName, {
+    isSilentAuto: false,
+    allowFallback: true,
+    hasPlaceholderThumb: Boolean(placeholderThumb),
+  });
   if (el.chkFullPreviewAutoRefresh && el.chkFullPreviewAutoRefresh.checked) {
     runFullPreviewAutoRefreshLoop();
   }
 }
 
-async function fetchFullPreviewFrame(sourceName, isSilentAuto = false) {
+async function fetchFullPreviewFrame(sourceName, options = {}) {
+  const opts = typeof options === 'boolean' ? { isSilentAuto: options, allowFallback: false } : (options || {});
+  const isSilentAuto = Boolean(opts.isSilentAuto);
+  const allowFallback = Boolean(opts.allowFallback) && !isSilentAuto;
+  const hasPlaceholderThumb = Boolean(opts.hasPlaceholderThumb);
+
+  const targetItem = activePreviewTarget?.item || null;
+  const targetScene = activePreviewTarget?.sceneName || null;
+  const isScene =
+    targetItem?.inputKind === 'scene' ||
+    (targetItem?.sourceName === targetScene && targetItem?.sceneItemId == null);
+  const targetCat = isScene ? 'screen' : (targetItem ? getSourceTypeCategory(targetItem) : 'generic');
+  const isMediaWithFallback = !isScene && (targetCat === 'video' || targetCat === 'camera' || targetCat === 'image');
+  const isHidden = !isScene && targetItem && targetItem.sceneItemEnabled === false;
+
+  const showUnavailableBox = (descText) => {
+    setFullPreviewFallbackStyle(false);
+    setFullPreviewImageSrc(null);
+    if (el.fullPreviewFallback) {
+      el.fullPreviewFallback.style.display = 'flex';
+      el.fullPreviewFallbackIcon.innerHTML = getTypeIconSvg(targetCat || 'generic');
+      el.fullPreviewFallbackTitle.textContent = 'Frame Unavailable';
+      el.fullPreviewFallbackDesc.textContent =
+        descText || 'Unable to capture latest frame. Source may be inactive or hidden in OBS.';
+    }
+    if (el.fullPreviewStatusText) {
+      el.fullPreviewStatusText.textContent = isHidden ? 'HIDDEN • OBS' : 'OBS UNAVAILABLE';
+    }
+  };
+
+  const tryFileBrowserFallback = async (obsErrMsg) => {
+    if (!allowFallback || !isMediaWithFallback) return false;
+    const fb = await fetchFallbackFullPreview(sourceName);
+    if (!activePreviewTarget || activePreviewTarget.item?.sourceName !== sourceName) {
+      if (fb?.isObjectUrl && fb.url) {
+        try { URL.revokeObjectURL(fb.url); } catch (_) {}
+      }
+      return true;
+    }
+    if (fb && fb.url) {
+      setFullPreviewImageSrc(fb.url, fb.isObjectUrl);
+      setFullPreviewFallbackStyle(true);
+      if (el.fullPreviewFallback) el.fullPreviewFallback.style.display = 'none';
+      if (el.fullPreviewTimestamp) el.fullPreviewTimestamp.textContent = new Date().toLocaleTimeString();
+      if (el.fullPreviewStatusText) {
+        const label = fb.sourceKind === 'rtsp' ? 'RTSP SNAPSHOT' : 'FILE PREVIEW';
+        el.fullPreviewStatusText.textContent = isHidden ? `HIDDEN • ${label}` : label;
+      }
+      // Also populate the 96px icon cache if missing
+      if (!thumbnailCache.get(sourceName)?.dataUrl) {
+        try {
+          const tiny = fb.blob
+            ? await blobToThumbDataUrl(fb.blob, 96)
+            : await downscaleDataUrlToThumb(fb.url, 96);
+          if (tiny) {
+            setThumbnailCacheEntry(sourceName, { dataUrl: tiny, timestamp: Date.now() });
+            savePersistedSourceThumb(sourceName, tiny);
+            applyThumbToSourceRows(sourceName, tiny);
+          }
+        } catch (_) {}
+      }
+      return true;
+    }
+    // If server fallback failed but we already showed a stretched cached icon on open, label it clearly
+    if (hasPlaceholderThumb && el.fullPreviewImg && el.fullPreviewImg.getAttribute('src')) {
+      setFullPreviewFallbackStyle(true);
+      if (el.fullPreviewFallback) el.fullPreviewFallback.style.display = 'none';
+      if (el.fullPreviewTimestamp) el.fullPreviewTimestamp.textContent = new Date().toLocaleTimeString();
+      if (el.fullPreviewStatusText) {
+        el.fullPreviewStatusText.textContent = isHidden ? 'HIDDEN • CACHED ICON' : 'CACHED ICON';
+      }
+      return true;
+    }
+    showUnavailableBox(obsErrMsg);
+    return true;
+  };
+
   try {
     if (!isSilentAuto && el.fullPreviewLoading) {
       el.fullPreviewLoading.style.display = 'flex';
     }
-    const targetItem = activePreviewTarget?.item || null;
-    const targetScene = activePreviewTarget?.sceneName || null;
-    const isScene =
-      targetItem?.inputKind === 'scene' ||
-      (targetItem?.sourceName === targetScene && targetItem?.sceneItemId == null);
 
-    // Request high-resolution frame (1280px width) and trim any OBS crop padding
+    // Request high-resolution frame (1280px width) from OBS and trim any crop padding
     const res = await fetchCroppedSourceScreenshot(sourceName, 1280, {
       sceneName: targetScene,
       sceneItemId: targetItem?.sceneItemId ?? null,
@@ -4966,10 +5142,18 @@ async function fetchFullPreviewFrame(sourceName, isSilentAuto = false) {
     if (!activePreviewTarget || activePreviewTarget.item?.sourceName !== sourceName) return;
 
     if (res && res.dataUrl) {
-      if (el.fullPreviewImg) {
-        el.fullPreviewImg.src = res.dataUrl;
-        el.fullPreviewImg.style.display = 'block';
+      const checkBlack = !isSilentAuto && isMediaWithFallback;
+      const isBlackFrame = checkBlack ? await isImageDataMostlyBlack(res.dataUrl) : false;
+      if (!activePreviewTarget || activePreviewTarget.item?.sourceName !== sourceName) return;
+
+      // On initial open only: if OBS returned an inactive black frame, fall back to File Browser 720p
+      if (isBlackFrame && allowFallback) {
+        const handled = await tryFileBrowserFallback('Source is currently hidden or inactive in OBS.');
+        if (handled) return;
       }
+
+      setFullPreviewFallbackStyle(false);
+      setFullPreviewImageSrc(res.dataUrl, false);
       if (el.fullPreviewFallback) {
         el.fullPreviewFallback.style.display = 'none';
       }
@@ -4977,36 +5161,35 @@ async function fetchFullPreviewFrame(sourceName, isSilentAuto = false) {
         el.fullPreviewTimestamp.textContent = new Date().toLocaleTimeString();
       }
       if (el.fullPreviewStatusText) {
-        el.fullPreviewStatusText.textContent = isSilentAuto ? 'LIVE (5 FPS)' : 'LATEST FRAME';
-      }
-      // Do NOT run black-frame check, localStorage writes, or thumbnailCache overwrites during 5 FPS auto-refresh loop
-      if (!isSilentAuto) {
-        const targetCat = targetItem ? getSourceTypeCategory(targetItem) : 'generic';
-        const isMediaWithFallback = targetCat === 'video' || targetCat === 'camera' || targetCat === 'image';
-        const isBlackFrame = isMediaWithFallback ? await isImageDataMostlyBlack(res.dataUrl) : false;
-        if (!isBlackFrame) {
-          const tiny = await downscaleDataUrlToThumb(res.dataUrl, 96);
-          setThumbnailCacheEntry(sourceName, { dataUrl: tiny, timestamp: Date.now() });
-          if (isMediaWithFallback) {
-            savePersistedSourceThumb(sourceName, tiny);
-          }
-          applyThumbToSourceRows(sourceName, tiny);
+        if (isSilentAuto) {
+          el.fullPreviewStatusText.textContent = isHidden ? 'HIDDEN • LIVE (5 FPS)' : 'LIVE (5 FPS)';
+        } else if (isBlackFrame) {
+          el.fullPreviewStatusText.textContent = isHidden ? 'HIDDEN • OBS (INACTIVE)' : 'OBS • INACTIVE';
+        } else {
+          el.fullPreviewStatusText.textContent = isHidden ? 'HIDDEN • OBS' : 'LATEST FRAME';
         }
+      }
+      // Do NOT run localStorage writes or thumbnailCache overwrites during 5 FPS auto-refresh loop
+      if (!isSilentAuto && !isBlackFrame) {
+        const tiny = await downscaleDataUrlToThumb(res.dataUrl, 96);
+        setThumbnailCacheEntry(sourceName, { dataUrl: tiny, timestamp: Date.now() });
+        if (isMediaWithFallback) {
+          savePersistedSourceThumb(sourceName, tiny);
+        }
+        applyThumbToSourceRows(sourceName, tiny);
       }
     } else {
       throw new Error('No image data returned from OBS');
     }
   } catch (err) {
     console.warn('[Full Preview Screenshot Failed]', err);
-    if (!isSilentAuto && el.fullPreviewImg && !el.fullPreviewImg.getAttribute('src')) {
-      el.fullPreviewImg.style.display = 'none';
-      if (el.fullPreviewFallback) {
-        el.fullPreviewFallback.style.display = 'flex';
-        el.fullPreviewFallbackIcon.innerHTML = getTypeIconSvg('generic');
-        el.fullPreviewFallbackTitle.textContent = 'Frame Unavailable';
-        el.fullPreviewFallbackDesc.textContent =
-          err.message || 'Unable to capture latest frame. Source may be inactive or hidden.';
-      }
+    if (!activePreviewTarget || activePreviewTarget.item?.sourceName !== sourceName) return;
+    if (allowFallback) {
+      const handled = await tryFileBrowserFallback(err.message);
+      if (handled) return;
+    }
+    if (!isSilentAuto) {
+      showUnavailableBox(err.message || 'Source may be inactive or hidden in OBS.');
     }
   } finally {
     if (el.fullPreviewLoading) {
@@ -5017,7 +5200,11 @@ async function fetchFullPreviewFrame(sourceName, isSilentAuto = false) {
 
 async function refreshFullPreview() {
   if (!activePreviewTarget || !activePreviewTarget.item) return;
-  await fetchFullPreviewFrame(activePreviewTarget.item.sourceName);
+  // Manual Refresh is strictly OBS-only (no File Browser fallback)
+  await fetchFullPreviewFrame(activePreviewTarget.item.sourceName, {
+    isSilentAuto: false,
+    allowFallback: false,
+  });
 }
 
 function closeFullPreviewModal() {
@@ -5026,6 +5213,8 @@ function closeFullPreviewModal() {
   }
   activePreviewTarget = null;
   isFullPreviewAutoRefreshRunning = false;
+  setFullPreviewFallbackStyle(false);
+  setFullPreviewImageSrc(null);
   if (el.chkFullPreviewAutoRefresh) {
     el.chkFullPreviewAutoRefresh.checked = false;
     const parentLabel = el.chkFullPreviewAutoRefresh.closest('.preview-auto-refresh-label');
