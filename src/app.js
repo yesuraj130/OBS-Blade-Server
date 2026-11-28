@@ -3886,11 +3886,25 @@ function extractMediaTargetFromObsSettings(settings) {
       if (val) return { rtspUrl: '', localFile: val };
     }
   }
+  if (Array.isArray(settings.files)) {
+    for (const entry of settings.files) {
+      const val = typeof entry?.value === 'string' ? entry.value.trim() : '';
+      if (val && /\.[a-z0-9]{2,5}$/i.test(val)) return { rtspUrl: '', localFile: val };
+    }
+  }
   const localFile =
     (typeof settings.local_file === 'string' && settings.local_file.trim()) ||
     (typeof settings.file === 'string' && settings.file.trim()) ||
     '';
   return { rtspUrl: '', localFile };
+}
+
+function isLocalImageFilePath(filePath) {
+  return typeof filePath === 'string' && /\.(png|jpe?g|gif|webp|svg|bmp|ico|tiff?|jfif|avif)$/i.test(filePath.trim());
+}
+
+function isServerThumbImagePath(filePath) {
+  return typeof filePath === 'string' && /\.(png|jpe?g|gif|webp|bmp|tiff?|jfif|avif)$/i.test(filePath.trim());
 }
 
 function fetchFallbackVideoOrRtspThumbnail(sourceName) {
@@ -3919,7 +3933,9 @@ function fetchFallbackVideoOrRtspThumbnail(sourceName) {
       }
 
       if (localFile) {
-        if (fileServerFfmpegAvailable) {
+        const isImgFile = isLocalImageFilePath(localFile);
+        const canUseFfmpegThumb = fileServerFfmpegAvailable && (!isImgFile || isServerThumbImagePath(localFile));
+        if (canUseFfmpegThumb) {
           const res = await fetch(
             getFileServerApiUrl(`/api/fs/thumbnail?path=${encodeURIComponent(localFile)}&w=160`),
             { headers }
@@ -3929,6 +3945,18 @@ function fetchFallbackVideoOrRtspThumbnail(sourceName) {
             const thumb = await blobToThumbDataUrl(blob, 96);
             if (thumb) return thumb;
           }
+        }
+        if (isImgFile) {
+          const res = await fetch(
+            getFileServerApiUrl(`/api/fs/preview?path=${encodeURIComponent(localFile)}`),
+            { headers }
+          );
+          if (res.ok) {
+            const blob = await res.blob();
+            const thumb = await blobToThumbDataUrl(blob, 96);
+            if (thumb) return thumb;
+          }
+          return '';
         }
         return await captureBrowserVideoThumbnail(localFile);
       }
@@ -3984,7 +4012,7 @@ function retryPendingVideoCameraThumbnails() {
   const scene = getCurrentTargetScene();
   state.sceneItems.forEach((item) => {
     const category = getSourceTypeCategory(item);
-    if (category !== 'video' && category !== 'camera') return;
+    if (category !== 'video' && category !== 'camera' && category !== 'image') return;
     if (sessionFallbackRefreshed.has(item.sourceName)) return;
     const cached = thumbnailCache.get(item.sourceName);
     if (cached && cached.dataUrl && !cached.isPersisted) return;
@@ -4384,7 +4412,7 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
     return;
   }
 
-  const isVideoOrCamera = category === 'video' || category === 'camera';
+  const isMediaWithFallback = category === 'video' || category === 'camera' || category === 'image';
   const showThumb = (dataUrl) => {
     imgEl.src = dataUrl;
     imgEl.onload = () => {
@@ -4403,7 +4431,7 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
 
   const now = Date.now();
   const cached = thumbnailCache.get(sourceName);
-  const persistedThumb = isVideoOrCamera ? getPersistedSourceThumb(sourceName) : '';
+  const persistedThumb = isMediaWithFallback ? getPersistedSourceThumb(sourceName) : '';
 
   if (cached && now - cached.timestamp < 30000) {
     if (cached.dataUrl) {
@@ -4425,7 +4453,7 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
   }
 
   const runVideoCameraFallback = async () => {
-    if (!isVideoOrCamera) {
+    if (!isMediaWithFallback) {
       setThumbnailCacheEntry(sourceName, { isError: true, timestamp: now });
       showFallback();
       return;
@@ -4436,7 +4464,7 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
     if (!alreadyTried && (fileServerStatusChecked || fileServerFfmpegAvailable)) {
       sessionFallbackRefreshed.add(sourceName);
       const fallbackUrl = await fetchFallbackVideoOrRtspThumbnail(sourceName);
-      if (fallbackUrl && !(await isImageDataMostlyBlack(fallbackUrl))) {
+      if (fallbackUrl && (category === 'image' || !(await isImageDataMostlyBlack(fallbackUrl)))) {
         setThumbnailCacheEntry(sourceName, { dataUrl: fallbackUrl, timestamp: Date.now() });
         savePersistedSourceThumb(sourceName, fallbackUrl);
         applyThumbToSourceRows(sourceName, fallbackUrl);
@@ -4458,12 +4486,12 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
       fetchCroppedSourceScreenshot(sourceName, 96, { sceneName, sceneItemId })
     );
     if (res && res.dataUrl) {
-      if (isVideoOrCamera && (await isImageDataMostlyBlack(res.dataUrl))) {
+      if (isMediaWithFallback && (await isImageDataMostlyBlack(res.dataUrl))) {
         await runVideoCameraFallback();
         return;
       }
       setThumbnailCacheEntry(sourceName, { dataUrl: res.dataUrl, timestamp: Date.now() });
-      if (isVideoOrCamera) {
+      if (isMediaWithFallback) {
         const tiny = await downscaleDataUrlToThumb(res.dataUrl, 96);
         setThumbnailCacheEntry(sourceName, { dataUrl: tiny, timestamp: Date.now() });
         savePersistedSourceThumb(sourceName, tiny);
@@ -4894,12 +4922,12 @@ async function fetchFullPreviewFrame(sourceName, isSilentAuto = false) {
       // Do NOT run black-frame check, localStorage writes, or thumbnailCache overwrites during 5 FPS auto-refresh loop
       if (!isSilentAuto) {
         const targetCat = targetItem ? getSourceTypeCategory(targetItem) : 'generic';
-        const isVidOrCam = targetCat === 'video' || targetCat === 'camera';
-        const isBlackFrame = isVidOrCam ? await isImageDataMostlyBlack(res.dataUrl) : false;
+        const isMediaWithFallback = targetCat === 'video' || targetCat === 'camera' || targetCat === 'image';
+        const isBlackFrame = isMediaWithFallback ? await isImageDataMostlyBlack(res.dataUrl) : false;
         if (!isBlackFrame) {
           const tiny = await downscaleDataUrlToThumb(res.dataUrl, 96);
           setThumbnailCacheEntry(sourceName, { dataUrl: tiny, timestamp: Date.now() });
-          if (isVidOrCam) {
+          if (isMediaWithFallback) {
             savePersistedSourceThumb(sourceName, tiny);
           }
           applyThumbToSourceRows(sourceName, tiny);

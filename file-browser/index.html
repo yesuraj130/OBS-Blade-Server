@@ -1279,6 +1279,7 @@ svg { display: block; flex-shrink: 0; }
   var BM_KEY = 'obs_fb_bookmarks';
 
   var IMG_EXTS = { '.png':1, '.jpg':1, '.jpeg':1, '.gif':1, '.webp':1, '.svg':1, '.bmp':1, '.ico':1 };
+  var IMG_THUMB_EXTS = { '.png':1, '.jpg':1, '.jpeg':1, '.gif':1, '.webp':1, '.bmp':1, '.tiff':1, '.tif':1, '.jfif':1, '.avif':1 };
   var VID_EXTS = { '.mp4':1, '.mov':1, '.mkv':1, '.webm':1, '.m4v':1, '.avi':1 };
   var AUD_EXTS = { '.mp3':1, '.wav':1, '.aac':1, '.flac':1, '.ogg':1, '.m4a':1 };
   var TXT_EXTS = { '.txt':1, '.log':1, '.json':1, '.srt':1, '.vtt':1, '.md':1, '.js':1, '.ts':1, '.css':1, '.html':1, '.xml':1, '.yml':1, '.yaml':1, '.ini':1, '.conf':1, '.env':1, '.sh':1, '.bat':1, '.csv':1 };
@@ -1763,6 +1764,7 @@ svg { display: block; flex-shrink: 0; }
       var isCut = Boolean(cutMap[item.path]);
       var ext = (item.ext || '').toLowerCase();
       var isImg = !item.isDirectory && Boolean(IMG_EXTS[ext]);
+      var useImgServerThumb = isImg && state.ffmpegAvailable && Boolean(IMG_THUMB_EXTS[ext]);
       var isVidThumb = !item.isDirectory && state.ffmpegAvailable && Boolean(VID_EXTS[ext]);
 
       var subLeft = item.isDrive
@@ -1773,7 +1775,7 @@ svg { display: block; flex-shrink: 0; }
       var dateText = formatDate(item.mtime);
 
       var badgeInner = isImg
-        ? '<img loading="lazy" alt="" src="' + previewUrl(item.path) + '" />'
+        ? '<img class="img-thumb-el" loading="lazy" alt="" src="' + (useImgServerThumb ? videoThumbUrl(item) : previewUrl(item.path)) + '" />'
         : isVidThumb
           ? iconSvg(item) + '<img class="vid-thumb-img" loading="lazy" alt="" src="' + videoThumbUrl(item) + '" />'
           : iconSvg(item);
@@ -1800,6 +1802,18 @@ svg { display: block; flex-shrink: 0; }
         card.querySelector('.row-name').textContent = item.name;
         card.querySelector('.row-sub').textContent = subLeft;
         card.querySelector('.row-date').textContent = dateText;
+      }
+
+      if (useImgServerThumb) {
+        var imgThumbEl = card.querySelector('.img-thumb-el');
+        if (imgThumbEl) {
+          imgThumbEl.addEventListener('error', function () {
+            if (!imgThumbEl.dataset.fallbackTried) {
+              imgThumbEl.dataset.fallbackTried = '1';
+              imgThumbEl.src = previewUrl(item.path);
+            }
+          });
+        }
       }
 
       if (isVidThumb) {

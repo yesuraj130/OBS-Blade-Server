@@ -52,6 +52,10 @@ const VIDEO_THUMB_EXTS = new Set([
   '.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi', '.flv', '.ts', '.wmv',
 ]);
 
+const IMAGE_THUMB_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tiff', '.tif', '.jfif', '.avif',
+]);
+
 function isExecutableFfmpeg(binPath) {
   if (!binPath || typeof binPath !== 'string') return false;
   try {
@@ -382,6 +386,17 @@ async function generateFileVideoThumbnail(resolvedPath, width, signal) {
     ];
     return await runFfmpegFrameCapture(startArgs, 2500, signal);
   }
+}
+
+async function generateFileImageThumbnail(resolvedPath, width, signal) {
+  const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease,format=yuvj420p`;
+  const args = [
+    '-hide_banner', '-loglevel', 'error',
+    '-i', resolvedPath,
+    '-frames:v', '1', '-vf', scaleFilter,
+    '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+  ];
+  return await runFfmpegFrameCapture(args, 2500, signal);
 }
 
 async function generateRtspThumbnail(rtspUrl, width, signal) {
@@ -1382,7 +1397,10 @@ async function startServer() {
     const rawPath = req.query.path ? String(req.query.path) : '';
     if (!rawPath) return res.status(400).json({ error: 'Missing file path' });
     const resolvedPath = path.resolve(rawPath);
-    if (!VIDEO_THUMB_EXTS.has(path.extname(resolvedPath).toLowerCase())) {
+    const ext = path.extname(resolvedPath).toLowerCase();
+    const isVideo = VIDEO_THUMB_EXTS.has(ext);
+    const isImage = IMAGE_THUMB_EXTS.has(ext);
+    if (!isVideo && !isImage) {
       return res.status(415).json({ error: 'Thumbnail is not supported for this file type' });
     }
     const abortCtx = createRequestAbortSignal(req, res);
@@ -1401,7 +1419,10 @@ async function startServer() {
       const buf = await getOrGenerateThumbnail(
         cacheKey,
         0,
-        (sig) => generateFileVideoThumbnail(resolvedPath, width, sig),
+        (sig) =>
+          isImage
+            ? generateFileImageThumbnail(resolvedPath, width, sig)
+            : generateFileVideoThumbnail(resolvedPath, width, sig),
         abortCtx.signal
       );
       if (abortCtx.signal.aborted || res.writableEnded) return;
@@ -1416,7 +1437,7 @@ async function startServer() {
       if (err?.code === 'EQUEUEFULL') {
         return res.status(503).json({ error: 'Thumbnail queue is busy, please retry' });
       }
-      res.status(502).json({ error: 'Failed to generate video thumbnail' });
+      res.status(502).json({ error: 'Failed to generate thumbnail' });
     } finally {
       abortCtx.cleanup();
     }
@@ -1463,7 +1484,10 @@ async function startServer() {
 
       if (rawPath) {
         const resolvedPath = path.resolve(rawPath);
-        if (!VIDEO_THUMB_EXTS.has(path.extname(resolvedPath).toLowerCase())) {
+        const ext = path.extname(resolvedPath).toLowerCase();
+        const isVideo = VIDEO_THUMB_EXTS.has(ext);
+        const isImage = IMAGE_THUMB_EXTS.has(ext);
+        if (!isVideo && !isImage) {
           return res.status(415).json({ error: 'Thumbnail is not supported for this file type' });
         }
         try {
@@ -1480,7 +1504,10 @@ async function startServer() {
           const buf = await getOrGenerateThumbnail(
             cacheKey,
             0,
-            (sig) => generateFileVideoThumbnail(resolvedPath, width, sig),
+            (sig) =>
+              isImage
+                ? generateFileImageThumbnail(resolvedPath, width, sig)
+                : generateFileVideoThumbnail(resolvedPath, width, sig),
             abortCtx.signal
           );
           if (abortCtx.signal.aborted || res.writableEnded) return;
