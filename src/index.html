@@ -89,14 +89,14 @@
           <span>Install App</span>
         </button>
 
-        <div class="dropdown-divider"></div>
+        <div id="dropdown-divider-stream-record" class="dropdown-divider" hidden></div>
 
-        <button id="btn-menu-toggle-stream" type="button" class="dropdown-menu-item">
+        <button id="btn-menu-toggle-stream" type="button" class="dropdown-menu-item" hidden>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
           <span id="text-menu-stream">Start Streaming</span>
         </button>
 
-        <button id="btn-menu-toggle-record" type="button" class="dropdown-menu-item">
+        <button id="btn-menu-toggle-record" type="button" class="dropdown-menu-item" hidden>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="8"/></svg>
           <span id="text-menu-record">Start Recording</span>
         </button>
@@ -276,14 +276,26 @@
             </label>
           </div>
 
-          <!-- Source Filters Toggle Row (Default Disabled) -->
+          <!-- Filters Toggle Row (Default Disabled) -->
           <div class="settings-row">
             <div class="settings-row-text">
-              <span class="settings-row-label">Source Filters</span>
-              <span class="settings-row-desc">Show inline filter icon on source rows. Sources without filters appear grayed out and can still be clicked.</span>
+              <span class="settings-row-label">Filters</span>
+              <span class="settings-row-desc">Show inline filter icon on source rows (grayed out when none) and Filters in the scene menu.</span>
             </div>
-            <label class="switch-control" for="toggle-source-filters" title="Source Filters">
+            <label class="switch-control" for="toggle-source-filters" title="Filters">
               <input type="checkbox" id="toggle-source-filters" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <!-- Edit Media / Text Toggle Row (Default Disabled) -->
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <span class="settings-row-label">Edit Media / Text</span>
+              <span class="settings-row-desc">Show Edit Text and Edit media(s) options in the source menu.</span>
+            </div>
+            <label class="switch-control" for="toggle-edit-media-text" title="Edit Media / Text">
+              <input type="checkbox" id="toggle-edit-media-text" />
               <span class="switch-slider"></span>
             </label>
           </div>
@@ -304,7 +316,7 @@
           <div class="settings-row">
             <div class="settings-row-text">
               <span class="settings-row-label">Pan &amp; Zoom (PTZ)</span>
-              <span class="settings-row-desc">Show Pan &amp; Zoom (PTZ) crop control in the source menu.</span>
+              <span class="settings-row-desc">Show inline PTZ icon on source rows. Lights up green when Live PTZ is active.</span>
             </div>
             <label class="switch-control" for="toggle-ptz" title="Pan & Zoom (PTZ)">
               <input type="checkbox" id="toggle-ptz" />
@@ -320,6 +332,18 @@
             </div>
             <label class="switch-control" for="toggle-rename-source" title="Rename Source">
               <input type="checkbox" id="toggle-rename-source" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <!-- Streaming & Recording Controls Toggle Row (Default Disabled) -->
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <span class="settings-row-label">Streaming &amp; Recording</span>
+              <span class="settings-row-desc">Show Start / Stop Streaming and Recording controls in the top menu.</span>
+            </div>
+            <label class="switch-control" for="toggle-stream-record" title="Streaming & Recording">
+              <input type="checkbox" id="toggle-stream-record" />
               <span class="switch-slider"></span>
             </label>
           </div>

@@ -28,9 +28,11 @@ const state = {
   showSourceTypeInList: false,
   enableSourceLock: false,
   enableSourceFilters: false,
+  enableEditMediaText: false,
   enableMediaPlayback: false,
   enablePtz: false,
   enableRenameSource: false,
+  enableStreamRecord: false,
   advancedOptionsEnabled: false,
   copiedTransform: null,
   activeEditTransform: null,
@@ -99,6 +101,7 @@ const el = {
   btnMenuAddScene: document.getElementById('btn-menu-add-scene'),
   btnMenuConnection: document.getElementById('btn-menu-connection'),
   btnMenuSettings: document.getElementById('btn-menu-settings'),
+  dropdownDividerStreamRecord: document.getElementById('dropdown-divider-stream-record'),
   btnMenuToggleStream: document.getElementById('btn-menu-toggle-stream'),
   textMenuStream: document.getElementById('text-menu-stream'),
   btnMenuToggleRecord: document.getElementById('btn-menu-toggle-record'),
@@ -248,9 +251,11 @@ const el = {
   // Advanced Options & Feature Toggles
   toggleSourceLock: document.getElementById('toggle-source-lock'),
   toggleSourceFilters: document.getElementById('toggle-source-filters'),
+  toggleEditMediaText: document.getElementById('toggle-edit-media-text'),
   toggleMediaPlayback: document.getElementById('toggle-media-playback'),
   togglePtz: document.getElementById('toggle-ptz'),
   toggleRenameSource: document.getElementById('toggle-rename-source'),
+  toggleStreamRecord: document.getElementById('toggle-stream-record'),
   toggleAdvancedOptions: document.getElementById('toggle-advanced-options'),
   btnClearThumbCache: document.getElementById('btn-clear-thumb-cache'),
   btnClearAllCache: document.getElementById('btn-clear-all-cache'),
@@ -597,6 +602,9 @@ function loadSavedPreferences() {
     const rawSourceFilters = localStorage.getItem('obs_blade_enable_source_filters');
     state.enableSourceFilters = rawSourceFilters === 'true'; // Default disabled
 
+    const rawEditMediaText = localStorage.getItem('obs_blade_enable_edit_media_text');
+    state.enableEditMediaText = rawEditMediaText === 'true'; // Default disabled
+
     const rawMediaPlayback = localStorage.getItem('obs_blade_enable_media_playback');
     state.enableMediaPlayback = rawMediaPlayback === 'true'; // Default disabled
 
@@ -605,6 +613,9 @@ function loadSavedPreferences() {
 
     const rawRenameSource = localStorage.getItem('obs_blade_enable_rename_source');
     state.enableRenameSource = rawRenameSource === 'true'; // Default disabled
+
+    const rawStreamRecord = localStorage.getItem('obs_blade_enable_stream_record');
+    state.enableStreamRecord = rawStreamRecord === 'true'; // Default disabled
 
     const rawAdvanced = localStorage.getItem('obs_blade_advanced_options');
     state.advancedOptionsEnabled = rawAdvanced === 'true'; // Default disabled
@@ -1198,7 +1209,7 @@ function setupObsEvents() {
     if (data?.sourceName) {
       thumbnailCache.delete(data.sourceName);
       sourceFilterCountCache.delete(data.sourceName);
-      if (state.enableSourceFilters) {
+      if (state.enableSourceFilters || state.enablePtz) {
         refreshSourceFilterBadge(data.sourceName, true);
       }
     }
@@ -1666,6 +1677,18 @@ function setupEventListeners() {
     });
   }
 
+  if (el.toggleEditMediaText) {
+    el.toggleEditMediaText.addEventListener('change', (e) => {
+      state.enableEditMediaText = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_enable_edit_media_text',
+          String(state.enableEditMediaText)
+        );
+      } catch (_) {}
+    });
+  }
+
   if (el.toggleMediaPlayback) {
     el.toggleMediaPlayback.addEventListener('change', (e) => {
       state.enableMediaPlayback = e.target.checked;
@@ -1687,6 +1710,14 @@ function setupEventListeners() {
           String(state.enablePtz)
         );
       } catch (_) {}
+
+      const target =
+        state.selectedCategoryScene === '__CURRENT__'
+          ? getCurrentTargetScene()
+          : state.selectedCategoryScene;
+      if (target) {
+        renderSourcesList(target, state.sceneItems);
+      }
     });
   }
 
@@ -1697,6 +1728,18 @@ function setupEventListeners() {
         localStorage.setItem(
           'obs_blade_enable_rename_source',
           String(state.enableRenameSource)
+        );
+      } catch (_) {}
+    });
+  }
+
+  if (el.toggleStreamRecord) {
+    el.toggleStreamRecord.addEventListener('change', (e) => {
+      state.enableStreamRecord = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_enable_stream_record',
+          String(state.enableStreamRecord)
         );
       } catch (_) {}
     });
@@ -2972,12 +3015,14 @@ function openSceneContextMenu(x, y, sceneName) {
     });
   }
 
-  // Filters option is ALWAYS shown for normal and advanced users to toggle existing filters
-  items.push({
-    label: 'Filters',
-    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><circle cx="8" cy="15" r="4"/><circle cx="16" cy="15" r="4"/></svg>`,
-    onClick: () => openFiltersModal({ type: 'scene', name: sceneName }),
-  });
+  // Filters option: Controlled by Filters toggle
+  if (state.enableSourceFilters) {
+    items.push({
+      label: 'Filters',
+      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><circle cx="8" cy="15" r="4"/><circle cx="16" cy="15" r="4"/></svg>`,
+      onClick: () => openFiltersModal({ type: 'scene', name: sceneName }),
+    });
+  }
 
   // New Scene & Delete Scene are available for advanced users
   if (state.advancedOptionsEnabled) {
@@ -3047,8 +3092,8 @@ function openSourceContextMenu(x, y, sceneName, item) {
   const isPlayable = isPlayableMediaSource(item);
   const menuItems = [];
 
-  // Quick Text / Lower-Third Editor: Available for ALL users on text sources
-  if (isText) {
+  // Quick Text / Lower-Third Editor: Controlled by Edit Media / Text toggle
+  if (isText && state.enableEditMediaText) {
     menuItems.push({
       label: 'Edit Text',
       icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`,
@@ -3056,8 +3101,8 @@ function openSourceContextMenu(x, y, sceneName, item) {
     });
   }
 
-  // Edit media(s): Available for ALL users on known image and video sources
-  if (isMedia) {
+  // Edit media(s): Controlled by Edit Media / Text toggle
+  if (isMedia && state.enableEditMediaText) {
     menuItems.push({
       label: 'Edit media(s)',
       icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
@@ -3091,15 +3136,6 @@ function openSourceContextMenu(x, y, sceneName, item) {
         ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>`
         : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
       onClick: () => toggleSceneItemLock(sceneName, item),
-    });
-  }
-
-  // Pan & Zoom (PTZ): Controlled by Pan & Zoom (PTZ) toggle
-  if (state.enablePtz) {
-    menuItems.push({
-      label: 'Pan & Zoom (PTZ)',
-      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>`,
-      onClick: () => openPtzModal(sceneName, item),
     });
   }
 
@@ -3196,8 +3232,9 @@ async function loadFiltersForTarget(target) {
     const res = await state.obs.call('GetSourceFilterList', { sourceName: target.name });
     const filters = res.filters || [];
     if (target.type === 'source') {
-      sourceFilterCountCache.set(target.name, filters.length);
-      updateSourceRowFiltersInPlace(target.name, filters.length);
+      const summary = summarizeSourceFilterBadges(filters);
+      sourceFilterCountCache.set(target.name, summary);
+      updateSourceRowFiltersInPlace(target.name, summary);
     }
     renderFiltersList(target, filters);
   } catch (err) {
@@ -3738,21 +3775,59 @@ function updateSourceRowLockInPlace(sceneItemId, locked) {
 const sourceFilterCountCache = new Map();
 const pendingSourceFilterChecks = new Set();
 
-function updateSourceRowFiltersInPlace(sourceName, filterCount) {
+function isLivePtzFilter(filter) {
+  if (!filter || !filter.filterName) return false;
+  return (
+    filter.filterName === LIVE_PTZ_FILTER_NAME ||
+    LEGACY_PTZ_FILTER_NAMES.includes(filter.filterName)
+  );
+}
+
+function summarizeSourceFilterBadges(filters) {
+  let nonPtzFilterCount = 0;
+  let hasActivePtz = false;
+  if (Array.isArray(filters)) {
+    for (const f of filters) {
+      if (isLivePtzFilter(f)) {
+        if (f.filterEnabled !== false) {
+          hasActivePtz = true;
+        }
+      } else {
+        nonPtzFilterCount++;
+      }
+    }
+  }
+  return { nonPtzFilterCount, hasActivePtz };
+}
+
+function updateSourceRowFiltersInPlace(sourceName, summary) {
   if (!el.sourcesListContainer || !sourceName) return;
+  const filterCount = summary?.nonPtzFilterCount || 0;
   const hasFilters = filterCount > 0;
+  const hasActivePtz = !!summary?.hasActivePtz;
   const rows = el.sourcesListContainer.querySelectorAll('.source-item-row-blade');
   rows.forEach((row) => {
     if (row.getAttribute('data-source-name') !== sourceName) return;
     const btnFilters = row.querySelector('.btn-blade-filters');
-    if (!btnFilters) return;
-    btnFilters.classList.toggle('has-filters', hasFilters);
-    btnFilters.classList.toggle('no-filters', !hasFilters);
-    const label = hasFilters
-      ? `Filters (${filterCount})`
-      : 'Filters (None)';
-    btnFilters.title = label;
-    btnFilters.setAttribute('aria-label', label);
+    if (btnFilters) {
+      btnFilters.classList.toggle('has-filters', hasFilters);
+      btnFilters.classList.toggle('no-filters', !hasFilters);
+      const label = hasFilters
+        ? `Filters (${filterCount})`
+        : 'Filters (None)';
+      btnFilters.title = label;
+      btnFilters.setAttribute('aria-label', label);
+    }
+    const btnPtz = row.querySelector('.btn-blade-ptz');
+    if (btnPtz) {
+      btnPtz.classList.toggle('ptz-active', hasActivePtz);
+      btnPtz.classList.toggle('ptz-inactive', !hasActivePtz);
+      const ptzLabel = hasActivePtz
+        ? 'Pan & Zoom (PTZ Active)'
+        : 'Pan & Zoom (PTZ)';
+      btnPtz.title = ptzLabel;
+      btnPtz.setAttribute('aria-label', ptzLabel);
+    }
   });
 }
 
@@ -3766,12 +3841,13 @@ async function refreshSourceFilterBadge(sourceName, force = false) {
   pendingSourceFilterChecks.add(sourceName);
   try {
     const res = await state.obs.call('GetSourceFilterList', { sourceName });
-    const count = Array.isArray(res?.filters) ? res.filters.length : 0;
-    sourceFilterCountCache.set(sourceName, count);
-    updateSourceRowFiltersInPlace(sourceName, count);
+    const summary = summarizeSourceFilterBadges(res?.filters);
+    sourceFilterCountCache.set(sourceName, summary);
+    updateSourceRowFiltersInPlace(sourceName, summary);
   } catch (_) {
-    sourceFilterCountCache.set(sourceName, 0);
-    updateSourceRowFiltersInPlace(sourceName, 0);
+    const emptySummary = { nonPtzFilterCount: 0, hasActivePtz: false };
+    sourceFilterCountCache.set(sourceName, emptySummary);
+    updateSourceRowFiltersInPlace(sourceName, emptySummary);
   } finally {
     pendingSourceFilterChecks.delete(sourceName);
   }
@@ -4819,14 +4895,17 @@ function renderSourcesList(sceneName, items) {
     const category = getSourceTypeCategory(item);
     const categoryLabel = category.toUpperCase();
     const isLocked = !!item.sceneItemLocked;
-    const cachedFilterCount = sourceFilterCountCache.get(item.sourceName);
-    const hasFilters = typeof cachedFilterCount === 'number' && cachedFilterCount > 0;
-    const filterTitle =
-      typeof cachedFilterCount === 'number'
-        ? hasFilters
-          ? `Filters (${cachedFilterCount})`
-          : 'Filters (None)'
-        : 'Filters';
+    const cachedSummary = sourceFilterCountCache.get(item.sourceName);
+    const hasFilters = !!cachedSummary && cachedSummary.nonPtzFilterCount > 0;
+    const hasActivePtz = !!cachedSummary && cachedSummary.hasActivePtz;
+    const filterTitle = cachedSummary
+      ? hasFilters
+        ? `Filters (${cachedSummary.nonPtzFilterCount})`
+        : 'Filters (None)'
+      : 'Filters';
+    const ptzTitle = hasActivePtz
+      ? 'Pan & Zoom (PTZ Active)'
+      : 'Pan & Zoom (PTZ)';
 
     row.innerHTML = `
       <div class="source-left-col">
@@ -4843,6 +4922,15 @@ function renderSourcesList(sceneName, items) {
         </div>
       </div>
       <div class="source-right-actions">
+        ${
+          state.enablePtz
+            ? `<button type="button" class="btn-blade-ptz ${hasActivePtz ? 'ptz-active' : 'ptz-inactive'}" title="${ptzTitle}" aria-label="${ptzTitle}">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>
+                </svg>
+              </button>`
+            : ''
+        }
         ${
           state.enableSourceFilters
             ? `<button type="button" class="btn-blade-filters ${hasFilters ? 'has-filters' : 'no-filters'}" title="${filterTitle}" aria-label="${filterTitle}">
@@ -4893,7 +4981,18 @@ function renderSourcesList(sceneName, items) {
       { passive: true }
     );
 
-    // Inline Filters button (Source Filters toggle)
+    // Inline PTZ button (Pan & Zoom toggle)
+    const btnPtz = row.querySelector('.btn-blade-ptz');
+    if (btnPtz) {
+      btnPtz.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openPtzModal(sceneName, item);
+      });
+      btnPtz.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+    }
+
+    // Inline Filters button (Filters toggle)
     const btnFilters = row.querySelector('.btn-blade-filters');
     if (btnFilters) {
       btnFilters.addEventListener('click', (e) => {
@@ -4902,9 +5001,10 @@ function renderSourcesList(sceneName, items) {
         openFiltersModal({ type: 'source', name: item.sourceName, sceneName });
       });
       btnFilters.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
-      if (!sourceFilterCountCache.has(item.sourceName)) {
-        refreshSourceFilterBadge(item.sourceName);
-      }
+    }
+
+    if ((btnFilters || btnPtz) && !sourceFilterCountCache.has(item.sourceName)) {
+      refreshSourceFilterBadge(item.sourceName);
     }
 
     // Lock button toggle (Lock / Unlock Source toggle)
@@ -7639,6 +7739,15 @@ function toggleDropdownMenu() {
   if (el.btnMenuAddScene) {
     el.btnMenuAddScene.hidden = !state.advancedOptionsEnabled;
   }
+  if (el.dropdownDividerStreamRecord) {
+    el.dropdownDividerStreamRecord.hidden = !state.enableStreamRecord;
+  }
+  if (el.btnMenuToggleStream) {
+    el.btnMenuToggleStream.hidden = !state.enableStreamRecord;
+  }
+  if (el.btnMenuToggleRecord) {
+    el.btnMenuToggleRecord.hidden = !state.enableStreamRecord;
+  }
   el.dropdownMenuOverlay.classList.toggle('open');
 }
 
@@ -7663,6 +7772,9 @@ function openSettingsModal() {
   if (el.toggleSourceFilters) {
     el.toggleSourceFilters.checked = state.enableSourceFilters;
   }
+  if (el.toggleEditMediaText) {
+    el.toggleEditMediaText.checked = state.enableEditMediaText;
+  }
   if (el.toggleMediaPlayback) {
     el.toggleMediaPlayback.checked = state.enableMediaPlayback;
   }
@@ -7671,6 +7783,9 @@ function openSettingsModal() {
   }
   if (el.toggleRenameSource) {
     el.toggleRenameSource.checked = state.enableRenameSource;
+  }
+  if (el.toggleStreamRecord) {
+    el.toggleStreamRecord.checked = state.enableStreamRecord;
   }
   if (el.toggleAdvancedOptions) {
     el.toggleAdvancedOptions.checked = state.advancedOptionsEnabled;
