@@ -3,7 +3,7 @@
 // Subfolder-safe for IIS subsite deployment & root Node hosting
 // ===========================================================================
 
-const CACHE_NAME = 'obs-blade-v12';
+const CACHE_NAME = 'obs-blade-v13';
 
 const STATIC_ASSETS = [
   './',
@@ -31,7 +31,7 @@ self.addEventListener('install', (event) => {
         STATIC_ASSETS.map((asset) =>
           fetch(asset, { cache: 'no-cache', credentials: 'same-origin' })
             .then((res) => {
-              if (res && res.status === 200) {
+              if (res && res.status === 200 && !res.redirected) {
                 return cache.put(asset, res);
               }
             })
@@ -69,26 +69,28 @@ self.addEventListener('fetch', (event) => {
   const basePath = new URL('./', self.location.href).pathname;
   if (!url.pathname.startsWith(basePath)) return;
 
-  // 1. Bypass Service Worker for APIs, file-browser, and WebSocket endpoints
+  // 1. Bypass Service Worker for APIs, file-browser, VNC, and WebSocket endpoints
   if (
     url.pathname.includes('/api/') ||
     url.pathname.includes('/file-browser') ||
+    url.pathname.includes('/obs-vnc') ||
     url.pathname.endsWith('/obs-ws') ||
     url.pathname.endsWith('/obs-real-ws')
   ) {
     return;
   }
 
-  // 2. Network-first with ETag revalidation (no-cache) and cache fallback for HTML navigation requests
+  // 2. Network-first with cache fallback for HTML navigation requests
+  // Keep original event.request so Chromium preserves redirect: 'manual' and navigation headers
   if (
     event.request.mode === 'navigate' ||
     url.pathname === basePath ||
     url.pathname.endsWith('.html')
   ) {
     event.respondWith(
-      fetch(event.request.url, { cache: 'no-cache', credentials: 'same-origin' })
+      fetch(event.request)
         .then((response) => {
-          if (response && response.status === 200) {
+          if (response && response.status === 200 && !response.redirected) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
           }
