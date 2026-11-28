@@ -4925,8 +4925,11 @@ function renderSourcesList(sceneName, items) {
         ${
           state.enablePtz
             ? `<button type="button" class="btn-blade-ptz ${hasActivePtz ? 'ptz-active' : 'ptz-inactive'}" title="${ptzTitle}" aria-label="${ptzTitle}">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                  <circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 17a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-2Z"/>
+                  <path d="M6 15v-2"/>
+                  <path d="M12 15V9"/>
+                  <circle cx="12" cy="6" r="3"/>
                 </svg>
               </button>`
             : ''
