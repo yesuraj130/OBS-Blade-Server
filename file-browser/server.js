@@ -94,11 +94,12 @@ const THUMB_CACHE_MAX_ITEMS = 300;
 const THUMB_CACHE_MAX_BYTES = 5 * 1024 * 1024;
 const RTSP_THUMB_TTL_MS = 30 * 1000;
 const FFMPEG_MAX_CONCURRENT = 2;
+const FFMPEG_MAX_QUEUE = 30;
 const FFMPEG_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 const thumbCache = new Map(); // key -> { buffer, createdAt, expiresAt }
 let thumbCacheBytes = 0;
-const pendingThumbJobs = new Map(); // key -> Promise<Buffer>
+const pendingThumbJobs = new Map(); // key -> { promise, controller, waiters }
 const ffmpegQueue = [];
 let ffmpegActiveCount = 0;
 
@@ -140,12 +141,43 @@ function setCachedThumb(key, buffer, ttlMs = 0) {
   }
 }
 
-function runFfmpegQueued(taskFn) {
+function makeThumbError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function runFfmpegQueued(taskFn, signal) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
+    }
+
+    let queueItem = null;
+    const onAbortWhileQueued = () => {
+      if (!queueItem) return;
+      const idx = ffmpegQueue.indexOf(queueItem);
+      if (idx !== -1) {
+        ffmpegQueue.splice(idx, 1);
+      }
+      queueItem = null;
+      reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
+    };
+
     const startNext = () => {
+      if (signal) signal.removeEventListener('abort', onAbortWhileQueued);
+      queueItem = null;
+      if (signal?.aborted) {
+        reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
+        if (ffmpegQueue.length > 0 && ffmpegActiveCount < FFMPEG_MAX_CONCURRENT) {
+          const next = ffmpegQueue.shift();
+          next();
+        }
+        return;
+      }
       ffmpegActiveCount++;
       Promise.resolve()
-        .then(taskFn)
+        .then(() => taskFn(signal))
         .then(resolve, reject)
         .finally(() => {
           ffmpegActiveCount = Math.max(0, ffmpegActiveCount - 1);
@@ -155,17 +187,27 @@ function runFfmpegQueued(taskFn) {
           }
         });
     };
+
     if (ffmpegActiveCount < FFMPEG_MAX_CONCURRENT) {
       startNext();
     } else {
-      ffmpegQueue.push(startNext);
+      if (ffmpegQueue.length >= FFMPEG_MAX_QUEUE) {
+        return reject(makeThumbError('Thumbnail queue is busy', 'EQUEUEFULL'));
+      }
+      queueItem = startNext;
+      ffmpegQueue.push(queueItem);
+      if (signal) {
+        signal.addEventListener('abort', onAbortWhileQueued, { once: true });
+      }
     }
   });
 }
 
-function runFfmpegFrameCapture(args, timeoutMs) {
+function runFfmpegFrameCapture(args, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
-    if (!FFMPEG_BIN) return reject(new Error('FFmpeg is not available on this server'));
+    if (!FFMPEG_BIN) return reject(makeThumbError('FFmpeg is not available on this server', 'ENOFFMPEG'));
+    if (signal?.aborted) return reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
+
     const proc = spawn(FFMPEG_BIN, args, {
       shell: false,
       windowsHide: true,
@@ -175,31 +217,41 @@ function runFfmpegFrameCapture(args, timeoutMs) {
     let totalBytes = 0;
     let settled = false;
 
+    const onAbort = () => {
+      try { proc.kill('SIGKILL'); } catch (_) {}
+      finish(makeThumbError('Thumbnail request aborted', 'ABORTED'));
+    };
+
     const finish = (err, buf) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else resolve(buf);
     };
 
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
       try { proc.kill('SIGKILL'); } catch (_) {}
-      finish(new Error('Thumbnail capture timed out'));
+      finish(makeThumbError('Thumbnail capture timed out', 'ETIMEDOUT'));
     }, timeoutMs);
 
     proc.stdout.on('data', (chunk) => {
       totalBytes += chunk.length;
       if (totalBytes > FFMPEG_MAX_OUTPUT_BYTES) {
         try { proc.kill('SIGKILL'); } catch (_) {}
-        finish(new Error('Thumbnail output exceeded limit'));
+        finish(makeThumbError('Thumbnail output exceeded limit', 'ELIMIT'));
         return;
       }
       chunks.push(chunk);
     });
 
     proc.on('error', () => {
-      finish(new Error('Failed to start FFmpeg'));
+      finish(makeThumbError('Failed to start FFmpeg', 'ESPAWN'));
     });
 
     proc.on('close', (code) => {
@@ -207,7 +259,7 @@ function runFfmpegFrameCapture(args, timeoutMs) {
       if (code === 0 && buf.length > 0) {
         finish(null, buf);
       } else {
-        finish(new Error('FFmpeg did not produce a frame'));
+        finish(makeThumbError('FFmpeg did not produce a frame', 'ENOFRAME'));
       }
     });
   });
@@ -231,27 +283,82 @@ function isValidRtspUrl(rawUrl) {
   }
 }
 
-function getOrGenerateThumbnail(cacheKey, ttlMs, generatorFn) {
-  const cached = getCachedThumb(cacheKey);
-  if (cached) return Promise.resolve(cached);
-
-  const pending = pendingThumbJobs.get(cacheKey);
-  if (pending) return pending;
-
-  const job = runFfmpegQueued(generatorFn)
-    .then((buf) => {
-      setCachedThumb(cacheKey, buf, ttlMs);
-      return buf;
-    })
-    .finally(() => {
-      pendingThumbJobs.delete(cacheKey);
-    });
-
-  pendingThumbJobs.set(cacheKey, job);
-  return job;
+function createRequestAbortSignal(req, res) {
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      ac.abort();
+    }
+  };
+  req.on('aborted', onClose);
+  res.on('close', onClose);
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      req.off('aborted', onClose);
+      res.off('close', onClose);
+    },
+  };
 }
 
-async function generateFileVideoThumbnail(resolvedPath, width) {
+function getOrGenerateThumbnail(cacheKey, ttlMs, generatorFn, reqSignal) {
+  const cached = getCachedThumb(cacheKey);
+  if (cached) return Promise.resolve(cached);
+  if (reqSignal?.aborted) {
+    return Promise.reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
+  }
+
+  let entry = pendingThumbJobs.get(cacheKey);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = runFfmpegQueued((sig) => generatorFn(sig), controller.signal)
+      .then((buf) => {
+        setCachedThumb(cacheKey, buf, ttlMs);
+        return buf;
+      })
+      .finally(() => {
+        pendingThumbJobs.delete(cacheKey);
+      });
+    entry = { promise, controller, waiters: 0 };
+    pendingThumbJobs.set(cacheKey, entry);
+  }
+
+  entry.waiters++;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onReqAbort = () => {
+      if (done) return;
+      done = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (entry.waiters === 0) {
+        entry.controller.abort();
+      }
+      reject(makeThumbError('Thumbnail request aborted', 'ABORTED'));
+    };
+
+    if (reqSignal) {
+      if (reqSignal.aborted) return onReqAbort();
+      reqSignal.addEventListener('abort', onReqAbort, { once: true });
+    }
+
+    entry.promise.then(
+      (buf) => {
+        if (done) return;
+        done = true;
+        if (reqSignal) reqSignal.removeEventListener('abort', onReqAbort);
+        resolve(buf);
+      },
+      (err) => {
+        if (done) return;
+        done = true;
+        if (reqSignal) reqSignal.removeEventListener('abort', onReqAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function generateFileVideoThumbnail(resolvedPath, width, signal) {
   const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease`;
   const seekArgs = [
     '-hide_banner', '-loglevel', 'error',
@@ -260,28 +367,39 @@ async function generateFileVideoThumbnail(resolvedPath, width) {
     '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
   ];
   try {
-    return await runFfmpegFrameCapture(seekArgs, 4000);
-  } catch (_) {
+    return await runFfmpegFrameCapture(seekArgs, 2500, signal);
+  } catch (err) {
+    // Only retry from 0s if -ss 1 exited quickly (e.g. <1s clip); skip retry on timeout/abort
+    if (err?.code === 'ETIMEDOUT' || err?.code === 'ABORTED' || signal?.aborted) {
+      throw err;
+    }
     const startArgs = [
       '-hide_banner', '-loglevel', 'error',
       '-i', resolvedPath,
       '-frames:v', '1', '-vf', scaleFilter,
       '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
     ];
-    return await runFfmpegFrameCapture(startArgs, 4000);
+    return await runFfmpegFrameCapture(startArgs, 2500, signal);
   }
 }
 
-async function generateRtspThumbnail(rtspUrl, width) {
+async function generateRtspThumbnail(rtspUrl, width, signal) {
   const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease`;
-  const args = [
+  const buildArgs = (transport) => [
     '-hide_banner', '-loglevel', 'error',
-    '-rtsp_transport', 'tcp',
+    '-rtsp_transport', transport,
     '-i', rtspUrl,
     '-frames:v', '1', '-vf', scaleFilter,
     '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
   ];
-  return await runFfmpegFrameCapture(args, 5500);
+  try {
+    return await runFfmpegFrameCapture(buildArgs('tcp'), 4000, signal);
+  } catch (err) {
+    if (err?.code === 'ABORTED' || signal?.aborted) {
+      throw err;
+    }
+    return await runFfmpegFrameCapture(buildArgs('udp'), 4000, signal);
+  }
 }
 
 function getConfiguredPassword() {
@@ -429,31 +547,50 @@ function getWindowsDrives() {
   return drives;
 }
 
-function copyRecursiveSync(src, dest) {
-  const st = fs.statSync(src);
+async function copyRecursiveAsync(src, dest) {
+  const st = await fs.promises.stat(src);
   if (st.isDirectory()) {
     if (isPathInside(dest, src) || path.resolve(src) === path.resolve(dest)) {
       throw new Error('Cannot copy a folder into itself');
     }
-    fs.mkdirSync(dest, { recursive: true });
-    for (const entry of fs.readdirSync(src)) {
-      copyRecursiveSync(path.join(src, entry), path.join(dest, entry));
+    if (typeof fs.promises.cp === 'function') {
+      await fs.promises.cp(src, dest, { recursive: true, force: true });
+      return;
+    }
+    await fs.promises.mkdir(dest, { recursive: true });
+    const children = await fs.promises.readdir(src);
+    for (const entry of children) {
+      await copyRecursiveAsync(path.join(src, entry), path.join(dest, entry));
     }
   } else {
-    fs.copyFileSync(src, dest);
+    await fs.promises.copyFile(src, dest);
   }
 }
 
-function moveEntrySync(src, dest) {
+async function moveEntryAsync(src, dest) {
   try {
-    fs.renameSync(src, dest);
+    await fs.promises.rename(src, dest);
   } catch (err) {
     if (err.code === 'EXDEV') {
-      copyRecursiveSync(src, dest);
-      fs.rmSync(src, { recursive: true, force: true });
+      await copyRecursiveAsync(src, dest);
+      await fs.promises.rm(src, { recursive: true, force: true });
     } else {
       throw err;
     }
+  }
+}
+
+async function countVisibleDirEntriesAsync(dirPath) {
+  let count = 0;
+  let dir = null;
+  try {
+    dir = await fs.promises.opendir(dirPath);
+    for await (const dirent of dir) {
+      if (!dirent.name.startsWith('.')) count++;
+    }
+    return count;
+  } catch (_) {
+    return null;
   }
 }
 
@@ -721,27 +858,40 @@ app.get('/api/fs/thumbnail', requireAuth, async (req, res) => {
   if (!VIDEO_THUMB_EXTS.has(ext)) {
     return res.status(415).json({ error: 'Thumbnail is not supported for this file type' });
   }
+  const abortCtx = createRequestAbortSignal(req, res);
   try {
-    if (!fs.existsSync(resolvedPath)) {
+    let st;
+    try {
+      st = await fs.promises.stat(resolvedPath);
+    } catch (_) {
       return res.status(404).json({ error: 'File not found' });
     }
-    const st = fs.statSync(resolvedPath);
     if (!st.isFile()) {
       return res.status(400).json({ error: 'Target is not a file' });
     }
     const width = normalizeThumbWidth(req.query.w || req.query.width);
     const cacheKey = `file:${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}|w=${width}`;
-    const buf = await getOrGenerateThumbnail(cacheKey, 0, () =>
-      generateFileVideoThumbnail(resolvedPath, width)
+    const buf = await getOrGenerateThumbnail(
+      cacheKey,
+      0,
+      (sig) => generateFileVideoThumbnail(resolvedPath, width, sig),
+      abortCtx.signal
     );
+    if (abortCtx.signal.aborted || res.writableEnded) return;
     res.set({
       'Content-Type': 'image/jpeg',
       'Cache-Control': 'private, max-age=86400',
       'X-Content-Type-Options': 'nosniff',
     });
     res.send(buf);
-  } catch (_) {
+  } catch (err) {
+    if (abortCtx.signal.aborted || res.writableEnded) return;
+    if (err?.code === 'EQUEUEFULL') {
+      return res.status(503).json({ error: 'Thumbnail queue is busy, please retry' });
+    }
     res.status(502).json({ error: 'Failed to generate video thumbnail' });
+  } finally {
+    abortCtx.cleanup();
   }
 });
 
@@ -755,61 +905,87 @@ app.post('/api/fs/thumbnail', requireAuth, async (req, res) => {
   const width = normalizeThumbWidth(req.body?.width || req.body?.w);
   const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
   const rawPath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+  const abortCtx = createRequestAbortSignal(req, res);
 
-  if (rawUrl) {
-    if (!isValidRtspUrl(rawUrl)) {
-      return res.status(400).json({ error: 'Only rtsp:// and rtsps:// stream URLs are supported' });
-    }
-    try {
-      const urlHash = crypto.createHash('sha256').update(rawUrl).digest('hex');
-      const cacheKey = `rtsp:${urlHash}|w=${width}`;
-      const buf = await getOrGenerateThumbnail(cacheKey, RTSP_THUMB_TTL_MS, () =>
-        generateRtspThumbnail(rawUrl, width)
-      );
-      res.set({
-        'Content-Type': 'image/jpeg',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      return res.send(buf);
-    } catch (_) {
-      return res.status(502).json({ error: 'Failed to capture RTSP thumbnail' });
-    }
-  }
-
-  if (rawPath) {
-    const resolvedPath = path.resolve(rawPath);
-    const ext = path.extname(resolvedPath).toLowerCase();
-    if (!VIDEO_THUMB_EXTS.has(ext)) {
-      return res.status(415).json({ error: 'Thumbnail is not supported for this file type' });
-    }
-    try {
-      if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
-        return res.status(404).json({ error: 'File not found' });
+  try {
+    if (rawUrl) {
+      if (!isValidRtspUrl(rawUrl)) {
+        return res.status(400).json({ error: 'Only rtsp:// and rtsps:// stream URLs are supported' });
       }
-      const st = fs.statSync(resolvedPath);
-      const cacheKey = `file:${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}|w=${width}`;
-      const buf = await getOrGenerateThumbnail(cacheKey, 0, () =>
-        generateFileVideoThumbnail(resolvedPath, width)
-      );
-      res.set({
-        'Content-Type': 'image/jpeg',
-        'Cache-Control': 'private, max-age=86400',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      return res.send(buf);
-    } catch (_) {
-      return res.status(502).json({ error: 'Failed to generate video thumbnail' });
+      try {
+        const urlHash = crypto.createHash('sha256').update(rawUrl).digest('hex');
+        const cacheKey = `rtsp:${urlHash}|w=${width}`;
+        const buf = await getOrGenerateThumbnail(
+          cacheKey,
+          RTSP_THUMB_TTL_MS,
+          (sig) => generateRtspThumbnail(rawUrl, width, sig),
+          abortCtx.signal
+        );
+        if (abortCtx.signal.aborted || res.writableEnded) return;
+        res.set({
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.send(buf);
+      } catch (err) {
+        if (abortCtx.signal.aborted || res.writableEnded) return;
+        if (err?.code === 'EQUEUEFULL') {
+          return res.status(503).json({ error: 'Thumbnail queue is busy, please retry' });
+        }
+        return res.status(502).json({ error: 'Failed to capture RTSP thumbnail' });
+      }
     }
-  }
 
-  return res.status(400).json({ error: 'Missing path or RTSP url' });
+    if (rawPath) {
+      const resolvedPath = path.resolve(rawPath);
+      const ext = path.extname(resolvedPath).toLowerCase();
+      if (!VIDEO_THUMB_EXTS.has(ext)) {
+        return res.status(415).json({ error: 'Thumbnail is not supported for this file type' });
+      }
+      try {
+        let st;
+        try {
+          st = await fs.promises.stat(resolvedPath);
+        } catch (_) {
+          return res.status(404).json({ error: 'File not found' });
+        }
+        if (!st.isFile()) {
+          return res.status(404).json({ error: 'File not found' });
+        }
+        const cacheKey = `file:${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}|w=${width}`;
+        const buf = await getOrGenerateThumbnail(
+          cacheKey,
+          0,
+          (sig) => generateFileVideoThumbnail(resolvedPath, width, sig),
+          abortCtx.signal
+        );
+        if (abortCtx.signal.aborted || res.writableEnded) return;
+        res.set({
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'private, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.send(buf);
+      } catch (err) {
+        if (abortCtx.signal.aborted || res.writableEnded) return;
+        if (err?.code === 'EQUEUEFULL') {
+          return res.status(503).json({ error: 'Thumbnail queue is busy, please retry' });
+        }
+        return res.status(502).json({ error: 'Failed to generate video thumbnail' });
+      }
+    }
+
+    return res.status(400).json({ error: 'Missing path or RTSP url' });
+  } finally {
+    abortCtx.cleanup();
+  }
 });
 
 /**
- * Filesystem Browser API (with Windows All-Drives support)
+ * Filesystem Browser API (async I/O with Windows All-Drives support)
  */
-app.get('/api/fs/browse', requireAuth, (req, res) => {
+app.get('/api/fs/browse', requireAuth, async (req, res) => {
   try {
     let requestedDir = req.query.dir ? String(req.query.dir).trim() : '';
     const isWindows = process.platform === 'win32';
@@ -831,13 +1007,12 @@ app.get('/api/fs/browse', requireAuth, (req, res) => {
     }
 
     let targetDir = null;
-    if (fs.existsSync(requestedDir)) {
-      try {
-        if (fs.statSync(requestedDir).isDirectory()) {
-          targetDir = path.resolve(requestedDir);
-        }
-      } catch (_) {}
-    }
+    try {
+      const st = await fs.promises.stat(requestedDir);
+      if (st.isDirectory()) {
+        targetDir = path.resolve(requestedDir);
+      }
+    } catch (_) {}
 
     if (!targetDir) {
       if (isWindows) {
@@ -851,35 +1026,39 @@ app.get('/api/fs/browse', requireAuth, (req, res) => {
       targetDir = '/';
     }
 
-    const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+    const entries = await fs.promises.readdir(targetDir, { withFileTypes: true });
+    const visibleEntries = entries.filter((e) => !e.name.startsWith('.'));
     const items = [];
+    const BATCH_SIZE = 16;
 
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      try {
-        const fullPath = path.join(targetDir, entry.name);
-        const st = fs.statSync(fullPath);
-        const isDir = st.isDirectory();
-        if (!isDir && !st.isFile()) continue;
-        let itemCount = null;
-        if (isDir) {
+    for (let i = 0; i < visibleEntries.length; i += BATCH_SIZE) {
+      const slice = visibleEntries.slice(i, i + BATCH_SIZE);
+      const resolvedBatch = await Promise.all(
+        slice.map(async (entry) => {
           try {
-            itemCount = fs.readdirSync(fullPath).filter((n) => !n.startsWith('.')).length;
+            const fullPath = path.join(targetDir, entry.name);
+            const st = await fs.promises.stat(fullPath);
+            const isDir = st.isDirectory();
+            if (!isDir && !st.isFile()) return null;
+            const itemCount = isDir ? await countVisibleDirEntriesAsync(fullPath) : null;
+            return {
+              name: entry.name,
+              path: fullPath,
+              isDirectory: isDir,
+              size: isDir ? 0 : st.size,
+              itemCount,
+              mtime: st.mtime ? st.mtime.toISOString() : null,
+              ext: isDir ? '' : path.extname(entry.name).toLowerCase(),
+              deletable: !isDir || itemCount === 0,
+            };
           } catch (_) {
-            itemCount = null;
+            return null;
           }
-        }
-        items.push({
-          name: entry.name,
-          path: fullPath,
-          isDirectory: isDir,
-          size: isDir ? 0 : st.size,
-          itemCount,
-          mtime: st.mtime ? st.mtime.toISOString() : null,
-          ext: isDir ? '' : path.extname(entry.name).toLowerCase(),
-          deletable: !isDir || itemCount === 0,
-        });
-      } catch (_) {}
+        })
+      );
+      for (const item of resolvedBatch) {
+        if (item) items.push(item);
+      }
     }
 
     items.sort((a, b) => {
@@ -1001,7 +1180,7 @@ app.post('/api/fs/rename', requireAuth, (req, res) => {
 /**
  * Copy File(s) or Folder(s)
  */
-app.post('/api/fs/copy', requireAuth, (req, res) => {
+app.post('/api/fs/copy', requireAuth, async (req, res) => {
   const sources = Array.isArray(req.body?.sources)
     ? req.body.sources
     : req.body?.sourcePath ? [req.body.sourcePath] : [];
@@ -1017,7 +1196,11 @@ app.post('/api/fs/copy', requireAuth, (req, res) => {
     const copied = [];
     for (const rawSrc of sources) {
       const srcPath = path.resolve(String(rawSrc));
-      if (!fs.existsSync(srcPath)) continue;
+      try {
+        await fs.promises.access(srcPath);
+      } catch (_) {
+        continue;
+      }
       const baseName = path.basename(srcPath);
       let targetPath = path.join(destDir, baseName);
       if (path.resolve(srcPath) === path.resolve(targetPath)) {
@@ -1025,7 +1208,7 @@ app.post('/api/fs/copy', requireAuth, (req, res) => {
         const stem = baseName.slice(0, baseName.length - ext.length);
         targetPath = path.join(destDir, `${stem}_copy_${Date.now().toString().slice(-4)}${ext}`);
       }
-      copyRecursiveSync(srcPath, targetPath);
+      await copyRecursiveAsync(srcPath, targetPath);
       copied.push(targetPath);
     }
     res.json({ success: true, copied });
@@ -1037,7 +1220,7 @@ app.post('/api/fs/copy', requireAuth, (req, res) => {
 /**
  * Move File(s) or Folder(s)
  */
-app.post('/api/fs/move', requireAuth, (req, res) => {
+app.post('/api/fs/move', requireAuth, async (req, res) => {
   const sources = Array.isArray(req.body?.sources)
     ? req.body.sources
     : req.body?.sourcePath ? [req.body.sourcePath] : [];
@@ -1053,10 +1236,14 @@ app.post('/api/fs/move', requireAuth, (req, res) => {
     const moved = [];
     for (const rawSrc of sources) {
       const srcPath = path.resolve(String(rawSrc));
-      if (!fs.existsSync(srcPath)) continue;
+      try {
+        await fs.promises.access(srcPath);
+      } catch (_) {
+        continue;
+      }
       const targetPath = path.join(destDir, path.basename(srcPath));
       if (path.resolve(srcPath) === path.resolve(targetPath)) continue;
-      moveEntrySync(srcPath, targetPath);
+      await moveEntryAsync(srcPath, targetPath);
       moved.push(targetPath);
     }
     res.json({ success: true, moved });
@@ -1068,7 +1255,7 @@ app.post('/api/fs/move', requireAuth, (req, res) => {
 /**
  * Move File(s) or Folder(s) to BackUp folder inside current directory
  */
-app.post('/api/fs/backup', requireAuth, (req, res) => {
+app.post('/api/fs/backup', requireAuth, async (req, res) => {
   const sources = Array.isArray(req.body?.sources)
     ? req.body.sources
     : Array.isArray(req.body?.paths)
@@ -1084,16 +1271,23 @@ app.post('/api/fs/backup', requireAuth, (req, res) => {
   }
   try {
     const backupDir = path.join(baseDir, 'BackUp');
-    if (fs.existsSync(backupDir) && !fs.statSync(backupDir).isDirectory()) {
-      return res.status(409).json({ error: 'A file named BackUp already exists in this folder' });
-    }
+    try {
+      const backupSt = await fs.promises.stat(backupDir);
+      if (!backupSt.isDirectory()) {
+        return res.status(409).json({ error: 'A file named BackUp already exists in this folder' });
+      }
+    } catch (_) {}
 
     const resolvedBackup = path.resolve(backupDir);
     const validSources = [];
     let skipped = 0;
     for (const rawSrc of sources) {
       const srcPath = path.resolve(String(rawSrc));
-      if (!fs.existsSync(srcPath)) continue;
+      try {
+        await fs.promises.access(srcPath);
+      } catch (_) {
+        continue;
+      }
       if (srcPath === resolvedBackup) {
         skipped++;
         continue;
@@ -1104,10 +1298,10 @@ app.post('/api/fs/backup', requireAuth, (req, res) => {
       return res.status(400).json({ error: 'Cannot move the BackUp folder into itself' });
     }
 
-    fs.mkdirSync(backupDir, { recursive: true });
+    await fs.promises.mkdir(backupDir, { recursive: true });
     const moved = [];
     for (const srcPath of validSources) {
-      const stat = fs.statSync(srcPath);
+      const stat = await fs.promises.stat(srcPath);
       const baseName = path.basename(srcPath);
       const ext = stat.isDirectory() ? '' : path.extname(baseName);
       const stem = ext ? baseName.slice(0, baseName.length - ext.length) : baseName;
@@ -1117,7 +1311,7 @@ app.post('/api/fs/backup', requireAuth, (req, res) => {
         targetPath = path.join(backupDir, `${stem} (${idx})${ext}`);
         idx++;
       }
-      moveEntrySync(srcPath, targetPath);
+      await moveEntryAsync(srcPath, targetPath);
       moved.push(targetPath);
     }
     res.json({ success: true, backupDir, moved, skipped });

@@ -31,6 +31,32 @@ const state = {
   activeEditTransform: null,
 };
 
+// Wrap state.obs.call with a safety timeout so half-open mobile Wi-Fi never hangs indefinitely
+(function attachObsCallTimeout(obsInstance) {
+  if (!obsInstance || typeof obsInstance.call !== 'function') return;
+  const rawCall = obsInstance.call.bind(obsInstance);
+  obsInstance.call = function timedObsCall(requestType, requestData, timeoutMs) {
+    const ms =
+      typeof timeoutMs === 'number' && timeoutMs > 0
+        ? timeoutMs
+        : requestType === 'GetSourceScreenshot'
+          ? 3500
+          : 6000;
+    let timer = null;
+    const reqPromise = rawCall(requestType, requestData);
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`OBS request "${requestType}" timed out after ${ms}ms`);
+        err.code = 'ETIMEDOUT';
+        reject(err);
+      }, ms);
+    });
+    return Promise.race([reqPromise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
+})(state.obs);
+
 // DOM Elements
 const el = {
   // App Bar
@@ -303,6 +329,41 @@ const el = {
   formSavePtzPreset: document.getElementById('form-save-ptz-preset'),
   inputPtzPresetName: document.getElementById('input-ptz-preset-name'),
   btnCancelSavePtzPreset: document.getElementById('btn-cancel-save-ptz-preset'),
+
+  // Live Stream / Recording Confirmation Modal
+  modalConfirmLiveAction: document.getElementById('modal-confirm-live-action'),
+  confirmLiveActionTitle: document.getElementById('confirm-live-action-title'),
+  confirmLiveActionDesc: document.getElementById('confirm-live-action-desc'),
+  btnCancelLiveAction: document.getElementById('btn-cancel-live-action'),
+  btnExecuteLiveAction: document.getElementById('btn-execute-live-action'),
+
+  // Quick Text / Lower-Third Editor Modal
+  modalQuickText: document.getElementById('modal-quick-text'),
+  btnBackQuickText: document.getElementById('btn-back-quick-text'),
+  btnCloseQuickText: document.getElementById('btn-close-quick-text'),
+  quickTextTitle: document.getElementById('quick-text-title'),
+  quickTextStatusBanner: document.getElementById('quick-text-status-banner'),
+  inputQuickText: document.getElementById('input-quick-text'),
+  btnClearQuickText: document.getElementById('btn-clear-quick-text'),
+  btnApplyQuickText: document.getElementById('btn-apply-quick-text'),
+
+  // Media Playback Controls Modal (Advanced Only)
+  modalMediaPlayback: document.getElementById('modal-media-playback'),
+  btnBackMediaPlayback: document.getElementById('btn-back-media-playback'),
+  btnCloseMediaPlayback: document.getElementById('btn-close-media-playback'),
+  mediaPlaybackTitle: document.getElementById('media-playback-title'),
+  mediaPlaybackStateBadge: document.getElementById('media-playback-state-badge'),
+  mediaPlaybackStatusBanner: document.getElementById('media-playback-status-banner'),
+  mediaTimeCurrent: document.getElementById('media-time-current'),
+  mediaTimeRemaining: document.getElementById('media-time-remaining'),
+  mediaTimeDuration: document.getElementById('media-time-duration'),
+  sliderMediaSeek: document.getElementById('slider-media-seek'),
+  btnMediaPrev: document.getElementById('btn-media-prev'),
+  btnMediaRestart: document.getElementById('btn-media-restart'),
+  btnMediaPlayPause: document.getElementById('btn-media-play-pause'),
+  mediaPlayPauseLabel: document.getElementById('media-play-pause-label'),
+  btnMediaStop: document.getElementById('btn-media-stop'),
+  btnMediaNext: document.getElementById('btn-media-next'),
 };
 
 // Wake lock sentinel instance
@@ -569,30 +630,61 @@ async function releaseWakeLock() {
 }
 
 // Re-acquire wake lock & automatically re-connect / health-check OBS WebSocket when tab becomes active
+// Single-flight lock + 500ms cooldown prevents duplicate bursts when Android fires visibilitychange + focus + pageshow together
+let tabActiveCheckInFlight = false;
+let lastTabActiveCheckAt = 0;
+
 async function handleTabActive() {
   if (state.wakeLockEnabled) {
     requestWakeLock();
+  }
+
+  // Resume paused 5 FPS preview loops when tab returns to foreground
+  if (document.visibilityState === 'visible' && state.obsStatus === 'connected') {
+    if (el.chkExpanderAutoRefresh?.checked && state.isPreviewExpanded && !isExpanderAutoRefreshRunning) {
+      runExpanderAutoRefreshLoop();
+    }
+    if (
+      el.chkFullPreviewAutoRefresh?.checked &&
+      activePreviewTarget?.item &&
+      el.modalFullPreview?.classList.contains('open') &&
+      !isFullPreviewAutoRefreshRunning
+    ) {
+      runFullPreviewAutoRefreshLoop();
+    }
   }
 
   // If user deliberately opened connection modal, don't interrupt them
   const isConnModalOpen = el.modalConnection && el.modalConnection.classList.contains('open');
   if (isConnModalOpen) return;
 
-  console.log('[App] Tab active / visible. Checking OBS connection health...');
-  if (
-    state.obsStatus !== 'connected' ||
-    !state.obs.identified ||
-    !state.obs.socket ||
-    state.obs.socket.readyState !== WebSocket.OPEN
-  ) {
-    if (state.url) {
-      connectObs(state.url, state.password, false);
+  const now = Date.now();
+  if (tabActiveCheckInFlight || now - lastTabActiveCheckAt < 500) {
+    return;
+  }
+  tabActiveCheckInFlight = true;
+  lastTabActiveCheckAt = now;
+
+  try {
+    console.log('[App] Tab active / visible. Checking OBS connection health...');
+    if (
+      state.obsStatus !== 'connected' ||
+      !state.obs.identified ||
+      !state.obs.socket ||
+      state.obs.socket.readyState !== WebSocket.OPEN
+    ) {
+      if (state.url) {
+        await connectObs(state.url, state.password, false);
+      } else {
+        connectToLocalSimulator();
+      }
     } else {
-      connectToLocalSimulator();
+      // Check health & re-sync initial state
+      await checkObsConnectionHealth();
     }
-  } else {
-    // Check health & re-sync initial state
-    checkObsConnectionHealth();
+  } finally {
+    tabActiveCheckInFlight = false;
+    lastTabActiveCheckAt = Date.now();
   }
 }
 
@@ -808,9 +900,11 @@ function scheduleObsReconnect() {
 
 async function syncObsInitialState() {
   try {
-    const [studioMode, sceneList] = await Promise.all([
+    const [studioMode, sceneList, streamStatus, recordStatus] = await Promise.all([
       state.obs.call('GetStudioModeEnabled').catch(() => ({ studioModeEnabled: false })),
       state.obs.call('GetSceneList').catch(() => ({ scenes: [] })),
+      state.obs.call('GetStreamStatus').catch(() => null),
+      state.obs.call('GetRecordStatus').catch(() => null),
     ]);
 
     state.studioMode = !!studioMode?.studioModeEnabled;
@@ -818,6 +912,19 @@ async function syncObsInitialState() {
     state.currentProgramScene = sceneList?.currentProgramSceneName || '';
     state.currentPreviewScene =
       sceneList?.currentPreviewSceneName || state.currentProgramScene;
+
+    if (streamStatus && typeof streamStatus.outputActive === 'boolean') {
+      state.isStreaming = streamStatus.outputActive;
+      if (el.textMenuStream) {
+        el.textMenuStream.textContent = state.isStreaming ? 'Stop Streaming' : 'Start Streaming';
+      }
+    }
+    if (recordStatus && typeof recordStatus.outputActive === 'boolean') {
+      state.isRecording = recordStatus.outputActive;
+      if (el.textMenuRecord) {
+        el.textMenuRecord.textContent = state.isRecording ? 'Stop Recording' : 'Start Recording';
+      }
+    }
 
     if (!state.selectedCategoryScene) {
       state.selectedCategoryScene = '__CURRENT__';
@@ -974,18 +1081,57 @@ function setupObsEvents() {
     renderTopSceneButtons();
   });
 
-  const handleSceneItemsEvent = () => {
+  const getDisplayedSceneName = () =>
+    state.selectedCategoryScene === '__CURRENT__' || !state.selectedCategoryScene
+      ? getCurrentTargetScene()
+      : state.selectedCategoryScene;
+
+  const handleSceneItemsEvent = (data) => {
+    const displayed = getDisplayedSceneName();
+    if (data?.sceneName && displayed && data.sceneName !== displayed) return;
     loadSourcesForScene(state.selectedCategoryScene);
   };
+
   state.obs.on('SceneItemEnableStateChanged', (data) => {
-    if (data?.sceneItemEnabled && Array.isArray(state.sceneItems)) {
-      const matched = state.sceneItems.find((i) => i.sceneItemId === data.sceneItemId);
-      if (matched?.sourceName) {
-        scheduleSourceThumbnailRefresh(matched.sourceName, data.sceneName, matched.sceneItemId, 600);
+    const displayed = getDisplayedSceneName();
+    if (data?.sceneName && displayed && data.sceneName !== displayed) return;
+
+    const itemId = data?.sceneItemId;
+    const enabled = !!data?.sceneItemEnabled;
+    if (itemId != null) {
+      clearEyePendingTimer(itemId);
+    }
+
+    if (Array.isArray(state.sceneItems)) {
+      const matched = state.sceneItems.find((i) => i.sceneItemId === itemId);
+      if (matched) {
+        matched.sceneItemEnabled = enabled;
+        const updatedInPlace = updateSourceRowEyeInPlace(itemId, enabled);
+        if (enabled && matched.sourceName) {
+          thumbnailCache.delete(matched.sourceName);
+          scheduleSourceThumbnailRefresh(matched.sourceName, data.sceneName || displayed, itemId, 600);
+        }
+        if (updatedInPlace) return;
       }
     }
     loadSourcesForScene(state.selectedCategoryScene);
   });
+
+  state.obs.on('SceneItemLockStateChanged', (data) => {
+    const displayed = getDisplayedSceneName();
+    if (data?.sceneName && displayed && data.sceneName !== displayed) return;
+    const itemId = data?.sceneItemId;
+    const locked = !!data?.sceneItemLocked;
+    if (Array.isArray(state.sceneItems)) {
+      const matched = state.sceneItems.find((i) => i.sceneItemId === itemId);
+      if (matched) {
+        matched.sceneItemLocked = locked;
+        if (updateSourceRowLockInPlace(itemId, locked)) return;
+      }
+    }
+    loadSourcesForScene(state.selectedCategoryScene);
+  });
+
   state.obs.on('SceneItemCreated', handleSceneItemsEvent);
   state.obs.on('SceneItemRemoved', handleSceneItemsEvent);
   state.obs.on('SceneItemListReindexed', handleSceneItemsEvent);
@@ -1099,24 +1245,124 @@ function setupEventListeners() {
       openCreateSceneModal();
     });
   }
-  el.btnMenuToggleStream.addEventListener('click', async (e) => {
+  el.btnMenuToggleStream.addEventListener('click', (e) => {
     e.preventDefault();
     closeDropdownMenu();
-    try {
-      await state.obs.call('ToggleStream');
-    } catch (err) {
-      alert(`Stream error: ${err.message}`);
-    }
+    openLiveActionConfirmModal('stream');
   });
-  el.btnMenuToggleRecord.addEventListener('click', async (e) => {
+  el.btnMenuToggleRecord.addEventListener('click', (e) => {
     e.preventDefault();
     closeDropdownMenu();
-    try {
-      await state.obs.call('ToggleRecord');
-    } catch (err) {
-      alert(`Record error: ${err.message}`);
-    }
+    openLiveActionConfirmModal('record');
   });
+
+  // Live Action Confirmation Modal
+  if (el.btnCancelLiveAction) {
+    el.btnCancelLiveAction.addEventListener('click', (e) => {
+      e.preventDefault();
+      closeLiveActionConfirmModal();
+    });
+  }
+  if (el.btnExecuteLiveAction) {
+    el.btnExecuteLiveAction.addEventListener('click', async (e) => {
+      e.preventDefault();
+      await executePendingLiveAction();
+    });
+  }
+
+  // Quick Text Editor Modal
+  if (el.btnBackQuickText) {
+    el.btnBackQuickText.addEventListener('click', (e) => {
+      e.preventDefault();
+      closeQuickTextModal();
+    });
+  }
+  if (el.btnCloseQuickText) {
+    el.btnCloseQuickText.addEventListener('click', (e) => {
+      e.preventDefault();
+      closeQuickTextModal();
+    });
+  }
+  if (el.btnClearQuickText) {
+    el.btnClearQuickText.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (el.inputQuickText) {
+        el.inputQuickText.value = '';
+        el.inputQuickText.focus();
+      }
+    });
+  }
+  if (el.btnApplyQuickText) {
+    el.btnApplyQuickText.addEventListener('click', async (e) => {
+      e.preventDefault();
+      await applyQuickTextChanges();
+    });
+  }
+
+  // Media Playback Controls Modal (Advanced Only)
+  if (el.btnBackMediaPlayback) {
+    el.btnBackMediaPlayback.addEventListener('click', (e) => {
+      e.preventDefault();
+      closeMediaPlaybackModal();
+    });
+  }
+  if (el.btnCloseMediaPlayback) {
+    el.btnCloseMediaPlayback.addEventListener('click', (e) => {
+      e.preventDefault();
+      closeMediaPlaybackModal();
+    });
+  }
+  if (el.btnMediaPlayPause) {
+    el.btnMediaPlayPause.addEventListener('click', (e) => {
+      e.preventDefault();
+      triggerActiveMediaAction(
+        activeMediaPlaybackState === 'OBS_MEDIA_STATE_PLAYING'
+          ? 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE'
+          : 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY'
+      );
+    });
+  }
+  if (el.btnMediaRestart) {
+    el.btnMediaRestart.addEventListener('click', (e) => {
+      e.preventDefault();
+      triggerActiveMediaAction('OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART');
+    });
+  }
+  if (el.btnMediaStop) {
+    el.btnMediaStop.addEventListener('click', (e) => {
+      e.preventDefault();
+      triggerActiveMediaAction('OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP');
+    });
+  }
+  if (el.btnMediaPrev) {
+    el.btnMediaPrev.addEventListener('click', (e) => {
+      e.preventDefault();
+      triggerActiveMediaAction('OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PREVIOUS');
+    });
+  }
+  if (el.btnMediaNext) {
+    el.btnMediaNext.addEventListener('click', (e) => {
+      e.preventDefault();
+      triggerActiveMediaAction('OBS_WEBSOCKET_MEDIA_INPUT_ACTION_NEXT');
+    });
+  }
+  if (el.sliderMediaSeek) {
+    el.sliderMediaSeek.addEventListener('pointerdown', () => {
+      isDraggingMediaSeek = true;
+    });
+    el.sliderMediaSeek.addEventListener('input', () => {
+      isDraggingMediaSeek = true;
+      updateMediaSeekPreviewReadout();
+    });
+    const commitSeek = async () => {
+      isDraggingMediaSeek = false;
+      await commitMediaSeekSlider();
+    };
+    el.sliderMediaSeek.addEventListener('change', commitSeek);
+    el.sliderMediaSeek.addEventListener('pointerup', () => {
+      setTimeout(() => { isDraggingMediaSeek = false; }, 120);
+    });
+  }
 
   // Edit Scene Buttons Modal
   if (el.btnBackEditScenes) {
@@ -1534,11 +1780,22 @@ function setupEventListeners() {
     el.modalHostFileBrowser,
     el.modalEditMedia,
     el.modalFullPreview,
+    el.modalConfirmLiveAction,
+    el.modalQuickText,
+    el.modalMediaPlayback,
   ].forEach((overlay) => {
     if (!overlay) return;
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay) {
-        overlay.classList.remove('open');
+        if (overlay === el.modalMediaPlayback) {
+          closeMediaPlaybackModal();
+        } else if (overlay === el.modalQuickText) {
+          closeQuickTextModal();
+        } else if (overlay === el.modalConfirmLiveAction) {
+          closeLiveActionConfirmModal();
+        } else {
+          overlay.classList.remove('open');
+        }
       }
     });
   });
@@ -1548,6 +1805,15 @@ function setupEventListeners() {
     if (e.key === 'Escape') {
       if (el.modalFullPreview && el.modalFullPreview.classList.contains('open')) {
         closeFullPreviewModal();
+      }
+      if (el.modalMediaPlayback && el.modalMediaPlayback.classList.contains('open')) {
+        closeMediaPlaybackModal();
+      }
+      if (el.modalQuickText && el.modalQuickText.classList.contains('open')) {
+        closeQuickTextModal();
+      }
+      if (el.modalConfirmLiveAction && el.modalConfirmLiveAction.classList.contains('open')) {
+        closeLiveActionConfirmModal();
       }
     }
   });
@@ -2615,8 +2881,28 @@ function isMediaSource(item) {
   );
 }
 
+function isTextSource(item) {
+  if (!item) return false;
+  const kind = (item?.inputKind || '').toLowerCase();
+  return (
+    kind.startsWith('text_') ||
+    kind.includes('text_gdiplus') ||
+    kind.includes('text_ft2') ||
+    kind.includes('text_pango') ||
+    getSourceTypeCategory(item) === 'text'
+  );
+}
+
+function isPlayableMediaSource(item) {
+  if (!item) return false;
+  const kind = (item?.inputKind || '').toLowerCase();
+  return kind === 'ffmpeg_source' || kind === 'vlc_source';
+}
+
 function openSourceContextMenu(x, y, sceneName, item) {
   const isMedia = isMediaSource(item);
+  const isText = isTextSource(item);
+  const isPlayable = isPlayableMediaSource(item);
   const menuItems = [];
 
   // Preview Source / Preview Page: Available for ALL users
@@ -2625,6 +2911,15 @@ function openSourceContextMenu(x, y, sceneName, item) {
     icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
     onClick: () => openSourceFullPreview(item, sceneName),
   });
+
+  // Quick Text / Lower-Third Editor: Available for ALL users on text sources
+  if (isText) {
+    menuItems.push({
+      label: 'Edit Text',
+      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`,
+      onClick: () => openQuickTextModal(item.sourceName, sceneName),
+    });
+  }
 
   // Edit media(s): Available for ALL users on known image and video sources
   if (isMedia) {
@@ -2649,29 +2944,47 @@ function openSourceContextMenu(x, y, sceneName, item) {
     onClick: () => openFiltersModal({ type: 'source', name: item.sourceName, sceneName }),
   });
 
-  // Toggle Visibility: available for all users
+  // Toggle Visibility: available for all users (uses spinner-over-eye + OBS event flow)
   menuItems.push({
     label: item.sceneItemEnabled ? 'Hide Source' : 'Show Source',
     icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
-    onClick: async () => {
-      try {
-        const next = !item.sceneItemEnabled;
-        await state.obs.call('SetSceneItemEnabled', {
-          sceneName,
-          sceneItemId: item.sceneItemId,
-          sceneItemEnabled: next,
-        });
-        item.sceneItemEnabled = next;
-        renderSourcesList(sceneName, state.sceneItems);
-      } catch (err) {
-        console.error(err);
-      }
-    },
+    onClick: () => requestToggleSceneItemVisibility(sceneName, item),
   });
 
-  // Advanced only: Pan & Zoom (PTZ), Edit Transform, Edit Source, Add Source, Remove from Scene
+  // Advanced only: Media Playback, Lock/Unlock, Move Up/Down, PTZ, Edit Transform, Edit Source, Add Source, Remove
   if (state.advancedOptionsEnabled) {
     menuItems.push({ divider: true });
+    if (isPlayable) {
+      menuItems.push({
+        label: 'Media Playback Controls',
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
+        onClick: () => openMediaPlaybackModal(item, sceneName),
+      });
+    }
+    menuItems.push({
+      label: item.sceneItemLocked ? 'Unlock Source' : 'Lock Source',
+      icon: item.sceneItemLocked
+        ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>`
+        : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+      onClick: () => toggleSceneItemLock(sceneName, item),
+    });
+    const itemIdx = Array.isArray(state.sceneItems)
+      ? state.sceneItems.findIndex((i) => i.sceneItemId === item.sceneItemId)
+      : -1;
+    if (itemIdx !== -1 && itemIdx < state.sceneItems.length - 1) {
+      menuItems.push({
+        label: 'Move Up (Bring Forward)',
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>`,
+        onClick: () => reorderSceneItemByDelta(sceneName, item, 1),
+      });
+    }
+    if (itemIdx > 0) {
+      menuItems.push({
+        label: 'Move Down (Send Backward)',
+        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`,
+        onClick: () => reorderSceneItemByDelta(sceneName, item, -1),
+      });
+    }
     menuItems.push({
       label: 'Pan & Zoom (PTZ)',
       icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>`,
@@ -3080,7 +3393,8 @@ function renderCategoryGrid() {
 }
 
 // 5. Load and Render Sources in Pure Black List
-// In-memory cache for source thumbnails: sourceName -> { dataUrl, isError, timestamp }
+// In-memory LRU cache for source thumbnails (max 80 entries): sourceName -> { dataUrl, isError, timestamp }
+const THUMB_CACHE_MAX_ENTRIES = 80;
 const thumbnailCache = new Map();
 // Persistent last-good-frame localStorage cache for video & camera sources (tiny 96px JPEGs)
 const SOURCE_THUMBS_STORAGE_KEY = 'obs_blade_source_thumbs_v1';
@@ -3088,29 +3402,100 @@ const SOURCE_THUMBS_MAX_ENTRIES = 60;
 const sessionFallbackRefreshed = new Set();
 const pendingFallbackThumbFetches = new Map();
 const pendingVisibilityRefreshTimers = new Map();
+const pendingEyeTimers = new Map(); // sceneItemId -> timeoutId
 let blackDetectCanvas = null;
 // Cache of uncropped base source dimensions: sourceName -> { origW, origH }
 const sourceBaseSizeCache = new Map();
-let ptzScreenshotTrimCanvas = null;
 
-function readPersistedSourceThumbs() {
-  try {
-    const raw = localStorage.getItem(SOURCE_THUMBS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch (_) {
-    return {};
+// In-memory mirror + debounced localStorage flush to avoid synchronous JSON churn
+let persistedThumbsMemoryCache = null;
+let persistedThumbsFlushTimer = null;
+
+// Concurrency limiter for thumbnail GetSourceScreenshot bursts (max 3 in flight)
+const SCREENSHOT_MAX_CONCURRENT = 3;
+let screenshotActiveCount = 0;
+const screenshotQueue = [];
+
+function runScreenshotQueued(taskFn) {
+  return new Promise((resolve, reject) => {
+    const startNext = () => {
+      screenshotActiveCount++;
+      Promise.resolve()
+        .then(taskFn)
+        .then(resolve, reject)
+        .finally(() => {
+          screenshotActiveCount = Math.max(0, screenshotActiveCount - 1);
+          if (screenshotQueue.length > 0) {
+            const next = screenshotQueue.shift();
+            next();
+          }
+        });
+    };
+    if (screenshotActiveCount < SCREENSHOT_MAX_CONCURRENT) {
+      startNext();
+    } else {
+      screenshotQueue.push(startNext);
+    }
+  });
+}
+
+function setThumbnailCacheEntry(sourceName, entry) {
+  if (!sourceName) return;
+  if (thumbnailCache.has(sourceName)) {
+    thumbnailCache.delete(sourceName);
+  }
+  thumbnailCache.set(sourceName, entry);
+  while (thumbnailCache.size > THUMB_CACHE_MAX_ENTRIES) {
+    const oldestKey = thumbnailCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    thumbnailCache.delete(oldestKey);
   }
 }
 
-function writePersistedSourceThumbs(mapObj) {
+function readPersistedSourceThumbs() {
+  if (persistedThumbsMemoryCache !== null) {
+    return persistedThumbsMemoryCache;
+  }
   try {
-    const entries = Object.entries(mapObj).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
+    const raw = localStorage.getItem(SOURCE_THUMBS_STORAGE_KEY);
+    if (!raw) {
+      persistedThumbsMemoryCache = {};
+      return persistedThumbsMemoryCache;
+    }
+    const parsed = JSON.parse(raw);
+    persistedThumbsMemoryCache = parsed && typeof parsed === 'object' ? parsed : {};
+    return persistedThumbsMemoryCache;
+  } catch (_) {
+    persistedThumbsMemoryCache = {};
+    return persistedThumbsMemoryCache;
+  }
+}
+
+function flushPersistedSourceThumbsNow() {
+  if (persistedThumbsFlushTimer) {
+    clearTimeout(persistedThumbsFlushTimer);
+    persistedThumbsFlushTimer = null;
+  }
+  if (!persistedThumbsMemoryCache) return;
+  try {
+    const entries = Object.entries(persistedThumbsMemoryCache).sort(
+      (a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0)
+    );
     const trimmed = Object.fromEntries(entries.slice(0, SOURCE_THUMBS_MAX_ENTRIES));
+    persistedThumbsMemoryCache = trimmed;
     localStorage.setItem(SOURCE_THUMBS_STORAGE_KEY, JSON.stringify(trimmed));
   } catch (_) {}
 }
+
+function schedulePersistedSourceThumbsFlush() {
+  if (persistedThumbsFlushTimer) return;
+  persistedThumbsFlushTimer = setTimeout(() => {
+    persistedThumbsFlushTimer = null;
+    flushPersistedSourceThumbsNow();
+  }, 350);
+}
+
+window.addEventListener('pagehide', flushPersistedSourceThumbsNow);
 
 function getPersistedSourceThumb(sourceName) {
   if (!sourceName) return '';
@@ -3123,7 +3508,7 @@ function savePersistedSourceThumb(sourceName, dataUrl) {
   if (!sourceName || !dataUrl || !dataUrl.startsWith('data:image/')) return;
   const all = readPersistedSourceThumbs();
   all[sourceName] = { dataUrl, ts: Date.now() };
-  writePersistedSourceThumbs(all);
+  schedulePersistedSourceThumbsFlush();
 }
 
 function deletePersistedSourceThumb(sourceName) {
@@ -3131,7 +3516,127 @@ function deletePersistedSourceThumb(sourceName) {
   const all = readPersistedSourceThumbs();
   if (sourceName in all) {
     delete all[sourceName];
-    writePersistedSourceThumbs(all);
+    schedulePersistedSourceThumbsFlush();
+  }
+}
+
+function getEyeIconInnerSvg(enabled) {
+  return enabled
+    ? `<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="currentColor"/>`
+    : `<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>`;
+}
+
+function getLockIconInnerSvg(locked) {
+  return locked
+    ? `<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>`
+    : `<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>`;
+}
+
+function clearEyePendingTimer(sceneItemId) {
+  const existing = pendingEyeTimers.get(sceneItemId);
+  if (existing) {
+    clearTimeout(existing);
+    pendingEyeTimers.delete(sceneItemId);
+  }
+}
+
+function findSourceRowByItemId(sceneItemId) {
+  if (!el.sourcesListContainer || sceneItemId == null) return null;
+  const rows = el.sourcesListContainer.querySelectorAll('.source-item-row-blade');
+  const targetId = String(sceneItemId);
+  for (const row of rows) {
+    if (row.getAttribute('data-scene-item-id') === targetId) return row;
+  }
+  return null;
+}
+
+function updateSourceRowEyeInPlace(sceneItemId, enabled) {
+  const row = findSourceRowByItemId(sceneItemId);
+  if (!row) return false;
+  const btnEye = row.querySelector('.btn-blade-eye');
+  if (!btnEye) return false;
+  btnEye.classList.remove('pending', 'visible', 'hidden');
+  btnEye.classList.add(enabled ? 'visible' : 'hidden');
+  const svg = btnEye.querySelector('svg');
+  if (svg) svg.innerHTML = getEyeIconInnerSvg(enabled);
+  return true;
+}
+
+function updateSourceRowLockInPlace(sceneItemId, locked) {
+  const row = findSourceRowByItemId(sceneItemId);
+  if (!row) return false;
+  const btnLock = row.querySelector('.btn-blade-lock');
+  if (!btnLock) return true; // Lock button only shown when advanced options enabled
+  btnLock.classList.toggle('locked', !!locked);
+  btnLock.title = locked ? 'Unlock Source' : 'Lock Source';
+  const svg = btnLock.querySelector('svg');
+  if (svg) svg.innerHTML = getLockIconInnerSvg(locked);
+  return true;
+}
+
+async function requestToggleSceneItemVisibility(sceneName, item) {
+  if (!item || item.sceneItemId == null) return;
+  const itemId = item.sceneItemId;
+  const row = findSourceRowByItemId(itemId);
+  const btnEye = row ? row.querySelector('.btn-blade-eye') : null;
+
+  clearEyePendingTimer(itemId);
+  if (btnEye) btnEye.classList.add('pending');
+
+  // If OBS does not confirm with SceneItemEnableStateChanged within 1.5s, resync entire scene
+  const fallbackTimer = setTimeout(() => {
+    pendingEyeTimers.delete(itemId);
+    if (btnEye) btnEye.classList.remove('pending');
+    loadSourcesForScene(state.selectedCategoryScene);
+  }, 1500);
+  pendingEyeTimers.set(itemId, fallbackTimer);
+
+  try {
+    const next = !item.sceneItemEnabled;
+    await state.obs.call('SetSceneItemEnabled', {
+      sceneName,
+      sceneItemId: itemId,
+      sceneItemEnabled: next,
+    });
+  } catch (err) {
+    console.error('[Toggle Visibility Error]', err);
+    clearEyePendingTimer(itemId);
+    if (btnEye) btnEye.classList.remove('pending');
+    loadSourcesForScene(state.selectedCategoryScene);
+  }
+}
+
+async function toggleSceneItemLock(sceneName, item) {
+  if (!item || item.sceneItemId == null) return;
+  try {
+    const nextLocked = !item.sceneItemLocked;
+    await state.obs.call('SetSceneItemLocked', {
+      sceneName,
+      sceneItemId: item.sceneItemId,
+      sceneItemLocked: nextLocked,
+    });
+    item.sceneItemLocked = nextLocked;
+    updateSourceRowLockInPlace(item.sceneItemId, nextLocked);
+  } catch (err) {
+    console.error('[Toggle Lock Error]', err);
+  }
+}
+
+async function reorderSceneItemByDelta(sceneName, item, delta) {
+  if (!item || item.sceneItemId == null || !Array.isArray(state.sceneItems)) return;
+  const currentIdx = state.sceneItems.findIndex((i) => i.sceneItemId === item.sceneItemId);
+  if (currentIdx === -1) return;
+  const targetIdx = Math.max(0, Math.min(state.sceneItems.length - 1, currentIdx + delta));
+  if (targetIdx === currentIdx) return;
+  try {
+    await state.obs.call('SetSceneItemIndex', {
+      sceneName,
+      sceneItemId: item.sceneItemId,
+      sceneItemIndex: targetIdx,
+    });
+    await loadSourcesForScene(state.selectedCategoryScene);
+  } catch (err) {
+    console.error('[Reorder Source Error]', err);
   }
 }
 
@@ -3572,10 +4077,7 @@ async function trimCroppedObsScreenshot(dataUrl, fracW, fracH, options = {}) {
       return { dataUrl, wasTrimmed: false, natW, natH };
     }
 
-    if (!ptzScreenshotTrimCanvas) {
-      ptzScreenshotTrimCanvas = document.createElement('canvas');
-    }
-    const canvas = ptzScreenshotTrimCanvas;
+    const canvas = document.createElement('canvas');
     canvas.width = natW;
     canvas.height = natH;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -3924,7 +4426,7 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
 
   const runVideoCameraFallback = async () => {
     if (!isVideoOrCamera) {
-      thumbnailCache.set(sourceName, { isError: true, timestamp: now });
+      setThumbnailCacheEntry(sourceName, { isError: true, timestamp: now });
       showFallback();
       return;
     }
@@ -3935,7 +4437,7 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
       sessionFallbackRefreshed.add(sourceName);
       const fallbackUrl = await fetchFallbackVideoOrRtspThumbnail(sourceName);
       if (fallbackUrl && !(await isImageDataMostlyBlack(fallbackUrl))) {
-        thumbnailCache.set(sourceName, { dataUrl: fallbackUrl, timestamp: Date.now() });
+        setThumbnailCacheEntry(sourceName, { dataUrl: fallbackUrl, timestamp: Date.now() });
         savePersistedSourceThumb(sourceName, fallbackUrl);
         applyThumbToSourceRows(sourceName, fallbackUrl);
         return;
@@ -3943,24 +4445,27 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
     }
 
     if (persistedThumb) {
-      thumbnailCache.set(sourceName, { dataUrl: persistedThumb, isPersisted: true, timestamp: Date.now() });
+      setThumbnailCacheEntry(sourceName, { dataUrl: persistedThumb, isPersisted: true, timestamp: Date.now() });
       showThumb(persistedThumb);
     } else {
-      thumbnailCache.set(sourceName, { isError: true, timestamp: Date.now() });
+      setThumbnailCacheEntry(sourceName, { isError: true, timestamp: Date.now() });
       showFallback();
     }
   };
 
   try {
-    const res = await fetchCroppedSourceScreenshot(sourceName, 96, { sceneName, sceneItemId });
+    const res = await runScreenshotQueued(() =>
+      fetchCroppedSourceScreenshot(sourceName, 96, { sceneName, sceneItemId })
+    );
     if (res && res.dataUrl) {
       if (isVideoOrCamera && (await isImageDataMostlyBlack(res.dataUrl))) {
         await runVideoCameraFallback();
         return;
       }
-      thumbnailCache.set(sourceName, { dataUrl: res.dataUrl, timestamp: Date.now() });
+      setThumbnailCacheEntry(sourceName, { dataUrl: res.dataUrl, timestamp: Date.now() });
       if (isVideoOrCamera) {
         const tiny = await downscaleDataUrlToThumb(res.dataUrl, 96);
+        setThumbnailCacheEntry(sourceName, { dataUrl: tiny, timestamp: Date.now() });
         savePersistedSourceThumb(sourceName, tiny);
       }
       showThumb(res.dataUrl);
@@ -3991,6 +4496,10 @@ async function loadSourcesForScene(sceneName) {
 }
 
 function renderSourcesList(sceneName, items) {
+  for (const timer of pendingEyeTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingEyeTimers.clear();
   el.sourcesListContainer.innerHTML = '';
 
   if (!items || items.length === 0) {
@@ -4011,10 +4520,11 @@ function renderSourcesList(sceneName, items) {
     const row = document.createElement('div');
     row.className = 'source-item-row-blade';
     row.setAttribute('data-source-name', item.sourceName);
+    row.setAttribute('data-scene-item-id', String(item.sceneItemId));
 
     const category = getSourceTypeCategory(item);
     const categoryLabel = category.toUpperCase();
-    const isMedia = isMediaSource(item);
+    const isLocked = !!item.sceneItemLocked;
 
     row.innerHTML = `
       <div class="source-left-col">
@@ -4031,15 +4541,21 @@ function renderSourcesList(sceneName, items) {
         </div>
       </div>
       <div class="source-right-actions">
-        <!-- Eye Icon Button (Toggle Visibility) -->
+        ${
+          state.advancedOptionsEnabled
+            ? `<button type="button" class="btn-blade-lock ${isLocked ? 'locked' : ''}" title="${isLocked ? 'Unlock Source' : 'Lock Source'}" aria-label="${isLocked ? 'Unlock Source' : 'Lock Source'}">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                  ${getLockIconInnerSvg(isLocked)}
+                </svg>
+              </button>`
+            : ''
+        }
+        <!-- Eye Icon Button (Toggle Visibility; spinner overlays eye while awaiting OBS confirmation) -->
         <button type="button" class="btn-blade-eye ${item.sceneItemEnabled ? 'visible' : 'hidden'}" title="Toggle Visibility">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-            ${
-              item.sceneItemEnabled
-                ? `<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="currentColor"/>`
-                : `<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>`
-            }
+            ${getEyeIconInnerSvg(item.sceneItemEnabled)}
           </svg>
+          <span class="eye-spin-overlay" aria-hidden="true"></span>
         </button>
       </div>
     `;
@@ -4066,28 +4582,25 @@ function renderSourcesList(sceneName, items) {
       { passive: true }
     );
 
-    // Eye button toggle
+    // Lock button toggle (Advanced Options only)
+    const btnLock = row.querySelector('.btn-blade-lock');
+    if (btnLock) {
+      btnLock.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleSceneItemLock(sceneName, item);
+      });
+      btnLock.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+    }
+
+    // Eye button toggle: immediately spins over eye icon, updates in-place on OBS event (1.5s resync fallback)
     const btnEye = row.querySelector('.btn-blade-eye');
-    btnEye.addEventListener('click', async (e) => {
+    btnEye.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      try {
-        const next = !item.sceneItemEnabled;
-        await state.obs.call('SetSceneItemEnabled', {
-          sceneName,
-          sceneItemId: item.sceneItemId,
-          sceneItemEnabled: next,
-        });
-        item.sceneItemEnabled = next;
-        if (next) {
-          thumbnailCache.delete(item.sourceName);
-          scheduleSourceThumbnailRefresh(item.sourceName, sceneName, item.sceneItemId, 600);
-        }
-        renderSourcesList(sceneName, items);
-      } catch (err) {
-        console.error(err);
-      }
+      requestToggleSceneItemVisibility(sceneName, item);
     });
+    btnEye.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
 
     // Right-click and long-press on source row to open source context menu (edit media, rename, filters, visibility, etc.)
     attachLongPressAndContextMenu(row, (x, y) => {
@@ -4190,11 +4703,15 @@ async function fetchPreviewSnapshot() {
   if (!target) return;
 
   try {
-    const res = await state.obs.call('GetSourceScreenshot', {
-      sourceName: target,
-      imageFormat: 'jpg',
-      imageWidth: 640,
-    });
+    const res = await state.obs.call(
+      'GetSourceScreenshot',
+      {
+        sourceName: target,
+        imageFormat: 'jpg',
+        imageWidth: 640,
+      },
+      2500
+    );
     if (res.imageData) {
       el.previewLiveImg.src = res.imageData;
       el.previewLiveImg.style.display = 'block';
@@ -4212,6 +4729,7 @@ async function runExpanderAutoRefreshLoop() {
   try {
     while (
       isExpanderAutoRefreshRunning &&
+      document.visibilityState === 'visible' &&
       el.chkExpanderAutoRefresh &&
       el.chkExpanderAutoRefresh.checked &&
       state.isPreviewExpanded &&
@@ -4242,6 +4760,7 @@ async function runFullPreviewAutoRefreshLoop() {
   try {
     while (
       isFullPreviewAutoRefreshRunning &&
+      document.visibilityState === 'visible' &&
       el.chkFullPreviewAutoRefresh &&
       el.chkFullPreviewAutoRefresh.checked &&
       activePreviewTarget &&
@@ -4372,18 +4891,19 @@ async function fetchFullPreviewFrame(sourceName, isSilentAuto = false) {
       if (el.fullPreviewStatusText) {
         el.fullPreviewStatusText.textContent = isSilentAuto ? 'LIVE (5 FPS)' : 'LATEST FRAME';
       }
-      // Update cache (avoid overwriting good video/camera thumbnail with a solid-black hidden frame)
-      const targetCat = targetItem ? getSourceTypeCategory(targetItem) : 'generic';
-      const isVidOrCam = targetCat === 'video' || targetCat === 'camera';
-      const isBlackFrame = isVidOrCam ? await isImageDataMostlyBlack(res.dataUrl) : false;
-      if (!isBlackFrame) {
-        thumbnailCache.set(sourceName, { dataUrl: res.dataUrl, timestamp: Date.now() });
-        if (isVidOrCam) {
-          downscaleDataUrlToThumb(res.dataUrl, 96).then((tiny) => {
+      // Do NOT run black-frame check, localStorage writes, or thumbnailCache overwrites during 5 FPS auto-refresh loop
+      if (!isSilentAuto) {
+        const targetCat = targetItem ? getSourceTypeCategory(targetItem) : 'generic';
+        const isVidOrCam = targetCat === 'video' || targetCat === 'camera';
+        const isBlackFrame = isVidOrCam ? await isImageDataMostlyBlack(res.dataUrl) : false;
+        if (!isBlackFrame) {
+          const tiny = await downscaleDataUrlToThumb(res.dataUrl, 96);
+          setThumbnailCacheEntry(sourceName, { dataUrl: tiny, timestamp: Date.now() });
+          if (isVidOrCam) {
             savePersistedSourceThumb(sourceName, tiny);
-          });
+          }
+          applyThumbToSourceRows(sourceName, tiny);
         }
-        applyThumbToSourceRows(sourceName, res.dataUrl);
       }
     } else {
       throw new Error('No image data returned from OBS');
@@ -6336,6 +6856,8 @@ async function applyPropertiesChanges() {
     });
 
     thumbnailCache.delete(state.selectedMediaSource);
+    deletePersistedSourceThumb(state.selectedMediaSource);
+    sessionFallbackRefreshed.delete(state.selectedMediaSource);
     loadSourcesForScene(state.selectedCategoryScene);
 
     if (state.isPreviewExpanded) {
@@ -6702,6 +7224,271 @@ function openConnectionModal() {
 
 function closeConnectionModal() {
   el.modalConnection.classList.remove('open');
+}
+
+// --- Live Stream / Recording Confirmation Modal ---
+let pendingLiveActionType = null; // 'stream' | 'record'
+
+function openLiveActionConfirmModal(actionType) {
+  if (!el.modalConfirmLiveAction) return;
+  pendingLiveActionType = actionType;
+  const isStopping = actionType === 'stream' ? state.isStreaming : state.isRecording;
+  if (actionType === 'stream') {
+    el.confirmLiveActionTitle.textContent = isStopping ? 'Stop Live Stream?' : 'Start Live Stream?';
+    el.confirmLiveActionDesc.textContent = isStopping
+      ? 'OBS Studio is currently streaming live. Are you sure you want to stop the stream?'
+      : 'Start streaming to your configured OBS Studio output now?';
+  } else {
+    el.confirmLiveActionTitle.textContent = isStopping ? 'Stop Recording?' : 'Start Recording?';
+    el.confirmLiveActionDesc.textContent = isStopping
+      ? 'OBS Studio is currently recording. Are you sure you want to stop the recording?'
+      : 'Start recording in OBS Studio now?';
+  }
+  if (el.btnExecuteLiveAction) {
+    el.btnExecuteLiveAction.textContent = isStopping
+      ? actionType === 'stream' ? 'Stop Stream' : 'Stop Recording'
+      : actionType === 'stream' ? 'Start Stream' : 'Start Recording';
+    el.btnExecuteLiveAction.className = isStopping ? 'btn-red-danger' : 'btn-blue-primary';
+  }
+  el.modalConfirmLiveAction.classList.add('open');
+}
+
+function closeLiveActionConfirmModal() {
+  if (el.modalConfirmLiveAction) el.modalConfirmLiveAction.classList.remove('open');
+  pendingLiveActionType = null;
+}
+
+async function executePendingLiveAction() {
+  const actionType = pendingLiveActionType;
+  if (!actionType) return;
+  const btn = el.btnExecuteLiveAction;
+  if (btn) btn.disabled = true;
+  try {
+    if (actionType === 'stream') {
+      await state.obs.call('ToggleStream');
+    } else {
+      await state.obs.call('ToggleRecord');
+    }
+    closeLiveActionConfirmModal();
+  } catch (err) {
+    console.error(`[Live Action ${actionType} Error]`, err);
+    if (el.confirmLiveActionDesc) {
+      el.confirmLiveActionDesc.textContent = `OBS error: ${err.message || 'Command failed'}`;
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// --- Quick Text / Lower-Third Editor Modal ---
+let activeQuickTextSource = null;
+
+function showQuickTextBanner(message, isError = false) {
+  if (!el.quickTextStatusBanner) return;
+  el.quickTextStatusBanner.textContent = message;
+  el.quickTextStatusBanner.className = `properties-status-banner ${isError ? 'error' : ''}`;
+  el.quickTextStatusBanner.style.display = 'block';
+}
+
+async function openQuickTextModal(sourceName) {
+  if (!sourceName || !el.modalQuickText) return;
+  activeQuickTextSource = sourceName;
+  if (el.quickTextTitle) el.quickTextTitle.textContent = sourceName;
+  if (el.quickTextStatusBanner) el.quickTextStatusBanner.style.display = 'none';
+  if (el.inputQuickText) {
+    el.inputQuickText.value = '';
+    el.inputQuickText.disabled = true;
+    el.inputQuickText.placeholder = 'Loading text from OBS...';
+  }
+  el.modalQuickText.classList.add('open');
+
+  try {
+    const res = await state.obs.call('GetInputSettings', { inputName: sourceName });
+    const settings = res?.inputSettings || {};
+    if (el.inputQuickText) {
+      el.inputQuickText.disabled = false;
+      el.inputQuickText.placeholder = 'Enter live text or lower-third copy...';
+      el.inputQuickText.value = typeof settings.text === 'string' ? settings.text : '';
+      el.inputQuickText.focus();
+    }
+    if (settings.read_from_file || settings.from_file) {
+      showQuickTextBanner('Note: This text source is set to "Read from file". Applying text will switch it to direct text.', false);
+    }
+  } catch (err) {
+    if (el.inputQuickText) el.inputQuickText.disabled = false;
+    showQuickTextBanner(`Failed to load text: ${err.message}`, true);
+  }
+}
+
+function closeQuickTextModal() {
+  if (el.modalQuickText) el.modalQuickText.classList.remove('open');
+  activeQuickTextSource = null;
+}
+
+async function applyQuickTextChanges() {
+  if (!activeQuickTextSource || !el.inputQuickText) return;
+  const sourceName = activeQuickTextSource;
+  const nextText = el.inputQuickText.value;
+  try {
+    if (el.btnApplyQuickText) el.btnApplyQuickText.textContent = 'Applying...';
+    await state.obs.call('SetInputSettings', {
+      inputName: sourceName,
+      inputSettings: {
+        text: nextText,
+        read_from_file: false,
+        from_file: false,
+      },
+      overlay: true,
+    });
+    thumbnailCache.delete(sourceName);
+    if (state.isPreviewExpanded) {
+      setTimeout(fetchPreviewSnapshot, 250);
+    }
+    showQuickTextBanner('✓ Text updated live in OBS Studio!', false);
+    if (el.btnApplyQuickText) {
+      el.btnApplyQuickText.textContent = '✓ Applied';
+      setTimeout(() => {
+        if (el.btnApplyQuickText) el.btnApplyQuickText.textContent = 'Apply Text';
+      }, 1200);
+    }
+  } catch (err) {
+    if (el.btnApplyQuickText) el.btnApplyQuickText.textContent = 'Apply Text';
+    showQuickTextBanner(`Failed to update text: ${err.message}`, true);
+  }
+}
+
+// --- Media Playback Controls Modal (Advanced Options Only) ---
+let activeMediaPlaybackItem = null;
+let activeMediaPlaybackState = 'OBS_MEDIA_STATE_STOPPED';
+let activeMediaDurationMs = 0;
+let activeMediaCursorMs = 0;
+let mediaPlaybackPollTimer = null;
+let isDraggingMediaSeek = false;
+
+function formatMediaDurationMs(ms) {
+  const safe = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function showMediaPlaybackBanner(message, isError = false) {
+  if (!el.mediaPlaybackStatusBanner) return;
+  if (!message) {
+    el.mediaPlaybackStatusBanner.style.display = 'none';
+    return;
+  }
+  el.mediaPlaybackStatusBanner.textContent = message;
+  el.mediaPlaybackStatusBanner.className = `properties-status-banner ${isError ? 'error' : ''}`;
+  el.mediaPlaybackStatusBanner.style.display = 'block';
+}
+
+function updateMediaPlaybackUi(status) {
+  const mediaState = status?.mediaState || 'OBS_MEDIA_STATE_STOPPED';
+  const duration = Math.max(0, Number(status?.mediaDuration) || 0);
+  const cursor = Math.max(0, Number(status?.mediaCursor) || 0);
+  activeMediaPlaybackState = mediaState;
+  activeMediaDurationMs = duration;
+  activeMediaCursorMs = cursor;
+
+  const shortLabel = mediaState.replace(/^OBS_MEDIA_STATE_/, '') || 'STOPPED';
+  if (el.mediaPlaybackStateBadge) el.mediaPlaybackStateBadge.textContent = shortLabel;
+  if (el.mediaPlayPauseLabel) {
+    el.mediaPlayPauseLabel.textContent = mediaState === 'OBS_MEDIA_STATE_PLAYING' ? 'Pause' : 'Play';
+  }
+  if (!isDraggingMediaSeek) {
+    if (el.mediaTimeCurrent) el.mediaTimeCurrent.textContent = formatMediaDurationMs(cursor);
+    if (el.mediaTimeDuration) el.mediaTimeDuration.textContent = formatMediaDurationMs(duration);
+    if (el.mediaTimeRemaining) {
+      el.mediaTimeRemaining.textContent =
+        duration > 0 ? `-${formatMediaDurationMs(Math.max(0, duration - cursor))}` : '-00:00';
+    }
+    if (el.sliderMediaSeek) {
+      el.sliderMediaSeek.disabled = duration <= 0;
+      el.sliderMediaSeek.max = String(duration > 0 ? duration : 1000);
+      el.sliderMediaSeek.value = String(duration > 0 ? Math.min(duration, cursor) : 0);
+    }
+  }
+}
+
+function updateMediaSeekPreviewReadout() {
+  if (!el.sliderMediaSeek) return;
+  const val = Math.max(0, Number(el.sliderMediaSeek.value) || 0);
+  if (el.mediaTimeCurrent) el.mediaTimeCurrent.textContent = formatMediaDurationMs(val);
+  if (el.mediaTimeRemaining && activeMediaDurationMs > 0) {
+    el.mediaTimeRemaining.textContent = `-${formatMediaDurationMs(Math.max(0, activeMediaDurationMs - val))}`;
+  }
+}
+
+async function commitMediaSeekSlider() {
+  if (!activeMediaPlaybackItem || !el.sliderMediaSeek || activeMediaDurationMs <= 0) return;
+  const targetMs = Math.max(0, Math.min(activeMediaDurationMs, Math.round(Number(el.sliderMediaSeek.value) || 0)));
+  try {
+    await state.obs.call('SetMediaInputCursor', {
+      inputName: activeMediaPlaybackItem.sourceName,
+      mediaCursor: targetMs,
+    });
+    activeMediaCursorMs = targetMs;
+    await pollActiveMediaPlaybackStatus();
+  } catch (err) {
+    showMediaPlaybackBanner(`Seek failed: ${err.message}`, true);
+  }
+}
+
+async function pollActiveMediaPlaybackStatus() {
+  if (!activeMediaPlaybackItem || !el.modalMediaPlayback?.classList.contains('open')) return;
+  if (document.visibilityState !== 'visible' || state.obsStatus !== 'connected') return;
+  try {
+    const res = await state.obs.call('GetMediaInputStatus', {
+      inputName: activeMediaPlaybackItem.sourceName,
+    });
+    showMediaPlaybackBanner('');
+    updateMediaPlaybackUi(res);
+  } catch (err) {
+    showMediaPlaybackBanner(`Status unavailable: ${err.message}`, true);
+  }
+}
+
+async function triggerActiveMediaAction(mediaAction) {
+  if (!activeMediaPlaybackItem) return;
+  try {
+    await state.obs.call('TriggerMediaInputAction', {
+      inputName: activeMediaPlaybackItem.sourceName,
+      mediaAction,
+    });
+    showMediaPlaybackBanner('');
+    setTimeout(pollActiveMediaPlaybackStatus, 180);
+  } catch (err) {
+    showMediaPlaybackBanner(`Playback action failed: ${err.message}`, true);
+  }
+}
+
+function openMediaPlaybackModal(item) {
+  if (!item || !item.sourceName || !el.modalMediaPlayback) return;
+  closeMediaPlaybackModal();
+  activeMediaPlaybackItem = item;
+  const isVlc = (item.inputKind || '').toLowerCase() === 'vlc_source';
+  if (el.mediaPlaybackTitle) el.mediaPlaybackTitle.textContent = item.sourceName;
+  if (el.btnMediaPrev) el.btnMediaPrev.style.display = isVlc ? 'inline-flex' : 'none';
+  if (el.btnMediaNext) el.btnMediaNext.style.display = isVlc ? 'inline-flex' : 'none';
+  showMediaPlaybackBanner('');
+  updateMediaPlaybackUi({ mediaState: 'OBS_MEDIA_STATE_NONE', mediaDuration: 0, mediaCursor: 0 });
+  el.modalMediaPlayback.classList.add('open');
+
+  pollActiveMediaPlaybackStatus();
+  mediaPlaybackPollTimer = setInterval(pollActiveMediaPlaybackStatus, 750);
+}
+
+function closeMediaPlaybackModal() {
+  if (mediaPlaybackPollTimer) {
+    clearInterval(mediaPlaybackPollTimer);
+    mediaPlaybackPollTimer = null;
+  }
+  isDraggingMediaSeek = false;
+  activeMediaPlaybackItem = null;
+  if (el.modalMediaPlayback) el.modalMediaPlayback.classList.remove('open');
 }
 
 function escapeHtml(str) {

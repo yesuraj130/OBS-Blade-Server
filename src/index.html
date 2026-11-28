@@ -1194,6 +1194,100 @@
       </div>
     </div>
 
+    <!-- 16. Live Stream / Recording Confirmation Modal -->
+    <div id="modal-confirm-live-action" class="blade-dialog-overlay">
+      <div class="blade-dialog-content blade-dialog-compact">
+        <div class="dialog-header-blade">
+          <span id="confirm-live-action-title" class="dialog-title-blade">Confirm Action</span>
+        </div>
+        <div id="confirm-live-action-desc" style="font-size: 13px; color: var(--obs-text-gray); margin: 10px 0 16px 0; line-height: 1.45;">
+          Are you sure you want to continue?
+        </div>
+        <div style="display: flex; gap: 8px; justify-content: flex-end;">
+          <button id="btn-cancel-live-action" type="button" class="btn-gray-secondary">Cancel</button>
+          <button id="btn-execute-live-action" type="button" class="btn-blue-primary">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 17. Quick Text / Lower-Third Editor Modal -->
+    <div id="modal-quick-text" class="blade-dialog-overlay">
+      <div class="blade-dialog-content" style="max-width: 520px;">
+        <div class="dialog-header-blade">
+          <button id="btn-back-quick-text" type="button" class="dialog-back-btn" title="Go Back">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>Back</span>
+          </button>
+          <div style="display: flex; flex-direction: column; align-items: center; max-width: 62%; overflow: hidden;">
+            <span id="quick-text-title" class="dialog-title-blade" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;">Edit Text</span>
+            <span class="source-type-badge">TEXT</span>
+          </div>
+          <button id="btn-close-quick-text" type="button" class="dialog-done-btn">Done</button>
+        </div>
+
+        <div id="quick-text-status-banner" class="properties-status-banner" style="display: none;"></div>
+
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+          <div>
+            <label style="font-size: 12px; font-weight: 600; color: var(--obs-text-gray);" for="input-quick-text">Text Content</label>
+            <textarea id="input-quick-text" class="input-blade quick-text-textarea" rows="5" placeholder="Enter live text or lower-third copy..."></textarea>
+          </div>
+          <div style="display: flex; gap: 8px; justify-content: space-between; align-items: center;">
+            <button id="btn-clear-quick-text" type="button" class="btn-gray-secondary">Clear</button>
+            <button id="btn-apply-quick-text" type="button" class="btn-blue-primary" style="flex: 1; padding: 11px 16px;">Apply Text</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 18. Media Playback Controls Modal (Advanced Only) -->
+    <div id="modal-media-playback" class="blade-dialog-overlay">
+      <div class="blade-dialog-content" style="max-width: 480px;">
+        <div class="dialog-header-blade">
+          <button id="btn-back-media-playback" type="button" class="dialog-back-btn" title="Go Back">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>Back</span>
+          </button>
+          <div style="display: flex; flex-direction: column; align-items: center; max-width: 62%; overflow: hidden;">
+            <span id="media-playback-title" class="dialog-title-blade" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;">Media Playback</span>
+            <span id="media-playback-state-badge" class="source-type-badge">STOPPED</span>
+          </div>
+          <button id="btn-close-media-playback" type="button" class="dialog-done-btn">Done</button>
+        </div>
+
+        <div id="media-playback-status-banner" class="properties-status-banner" style="display: none;"></div>
+
+        <div class="media-playback-panel">
+          <div class="media-time-row">
+            <span id="media-time-current">00:00</span>
+            <span id="media-time-remaining" class="media-time-rem">-00:00</span>
+            <span id="media-time-duration">00:00</span>
+          </div>
+          <input id="slider-media-seek" type="range" min="0" max="1000" value="0" step="1" class="media-seek-slider" aria-label="Seek media position" />
+
+          <div class="media-transport-row">
+            <button id="btn-media-prev" type="button" class="btn-media-transport" title="Previous Track" style="display: none;">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+            </button>
+            <button id="btn-media-restart" type="button" class="btn-media-transport" title="Restart">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+              <span>Restart</span>
+            </button>
+            <button id="btn-media-play-pause" type="button" class="btn-media-transport btn-media-primary" title="Play / Pause">
+              <span id="media-play-pause-label">Play</span>
+            </button>
+            <button id="btn-media-stop" type="button" class="btn-media-transport" title="Stop">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+              <span>Stop</span>
+            </button>
+            <button id="btn-media-next" type="button" class="btn-media-transport" title="Next Track" style="display: none;">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <script src="./config.js"></script>
     <script src="./obs-websocket-js.js"></script>
     <script type="module" src="./app.js"></script>
