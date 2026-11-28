@@ -15,7 +15,7 @@ import crypto from 'crypto';
 import { fileURLToPath, pathToFileURL } from 'url';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { execFile, exec, spawn } from 'child_process';
+import { execFile, exec, spawn, spawnSync } from 'child_process';
 import net from 'net';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -46,6 +46,244 @@ try {
   }
 } catch (err) {
   console.warn('[Server] Failed to load file-browser/config.js, using defaults:', err.message);
+}
+
+const VIDEO_THUMB_EXTS = new Set([
+  '.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi', '.flv', '.ts', '.wmv',
+]);
+
+function isExecutableFfmpeg(binPath) {
+  if (!binPath || typeof binPath !== 'string') return false;
+  try {
+    const res = spawnSync(binPath, ['-version'], {
+      timeout: 3000,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    return !res.error && res.status === 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+function detectFfmpegBinary() {
+  const candidates = [];
+  if (typeof fileBrowserConfig.ffmpegPath === 'string' && fileBrowserConfig.ffmpegPath.trim()) {
+    candidates.push(fileBrowserConfig.ffmpegPath.trim());
+  }
+  const localFbBin = path.resolve(
+    __dirname,
+    'file-browser',
+    process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+  );
+  if (fs.existsSync(localFbBin)) {
+    candidates.push(localFbBin);
+  }
+  if (typeof process.env.FFMPEG_PATH === 'string' && process.env.FFMPEG_PATH.trim()) {
+    candidates.push(process.env.FFMPEG_PATH.trim());
+  }
+  candidates.push('ffmpeg');
+
+  for (const candidate of candidates) {
+    if (isExecutableFfmpeg(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+const FFMPEG_BIN = detectFfmpegBinary();
+
+const THUMB_CACHE_MAX_ITEMS = 300;
+const THUMB_CACHE_MAX_BYTES = 5 * 1024 * 1024;
+const RTSP_THUMB_TTL_MS = 30 * 1000;
+const FFMPEG_MAX_CONCURRENT = 2;
+const FFMPEG_MAX_OUTPUT_BYTES = 1024 * 1024;
+
+const thumbCache = new Map();
+let thumbCacheBytes = 0;
+const pendingThumbJobs = new Map();
+const ffmpegQueue = [];
+let ffmpegActiveCount = 0;
+
+function getCachedThumb(key) {
+  const entry = thumbCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt && Date.now() > entry.expiresAt) {
+    thumbCache.delete(key);
+    thumbCacheBytes = Math.max(0, thumbCacheBytes - entry.buffer.length);
+    return null;
+  }
+  thumbCache.delete(key);
+  thumbCache.set(key, entry);
+  return entry.buffer;
+}
+
+function setCachedThumb(key, buffer, ttlMs = 0) {
+  if (!buffer || !buffer.length || buffer.length > FFMPEG_MAX_OUTPUT_BYTES) return;
+  const existing = thumbCache.get(key);
+  if (existing) {
+    thumbCache.delete(key);
+    thumbCacheBytes = Math.max(0, thumbCacheBytes - existing.buffer.length);
+  }
+  thumbCache.set(key, {
+    buffer,
+    createdAt: Date.now(),
+    expiresAt: ttlMs > 0 ? Date.now() + ttlMs : 0,
+  });
+  thumbCacheBytes += buffer.length;
+
+  while (thumbCache.size > THUMB_CACHE_MAX_ITEMS || thumbCacheBytes > THUMB_CACHE_MAX_BYTES) {
+    const oldestKey = thumbCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = thumbCache.get(oldestKey);
+    thumbCache.delete(oldestKey);
+    if (oldest) thumbCacheBytes = Math.max(0, thumbCacheBytes - oldest.buffer.length);
+  }
+}
+
+function runFfmpegQueued(taskFn) {
+  return new Promise((resolve, reject) => {
+    const startNext = () => {
+      ffmpegActiveCount++;
+      Promise.resolve()
+        .then(taskFn)
+        .then(resolve, reject)
+        .finally(() => {
+          ffmpegActiveCount = Math.max(0, ffmpegActiveCount - 1);
+          if (ffmpegQueue.length > 0) {
+            const next = ffmpegQueue.shift();
+            next();
+          }
+        });
+    };
+    if (ffmpegActiveCount < FFMPEG_MAX_CONCURRENT) {
+      startNext();
+    } else {
+      ffmpegQueue.push(startNext);
+    }
+  });
+}
+
+function runFfmpegFrameCapture(args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    if (!FFMPEG_BIN) return reject(new Error('FFmpeg is not available on this server'));
+    const proc = spawn(FFMPEG_BIN, args, {
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const finish = (err, buf) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(buf);
+    };
+
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch (_) {}
+      finish(new Error('Thumbnail capture timed out'));
+    }, timeoutMs);
+
+    proc.stdout.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > FFMPEG_MAX_OUTPUT_BYTES) {
+        try { proc.kill('SIGKILL'); } catch (_) {}
+        finish(new Error('Thumbnail output exceeded limit'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    proc.on('error', () => {
+      finish(new Error('Failed to start FFmpeg'));
+    });
+
+    proc.on('close', (code) => {
+      const buf = Buffer.concat(chunks);
+      if (code === 0 && buf.length > 0) {
+        finish(null, buf);
+      } else {
+        finish(new Error('FFmpeg did not produce a frame'));
+      }
+    });
+  });
+}
+
+function normalizeThumbWidth(rawWidth) {
+  const n = Number(rawWidth);
+  if (!Number.isFinite(n) || n <= 0) return 160;
+  return Math.max(48, Math.min(480, Math.round(n)));
+}
+
+function isValidRtspUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\r\n\x00]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'rtsp:' || parsed.protocol === 'rtsps:';
+  } catch (_) {
+    return false;
+  }
+}
+
+function getOrGenerateThumbnail(cacheKey, ttlMs, generatorFn) {
+  const cached = getCachedThumb(cacheKey);
+  if (cached) return Promise.resolve(cached);
+
+  const pending = pendingThumbJobs.get(cacheKey);
+  if (pending) return pending;
+
+  const job = runFfmpegQueued(generatorFn)
+    .then((buf) => {
+      setCachedThumb(cacheKey, buf, ttlMs);
+      return buf;
+    })
+    .finally(() => {
+      pendingThumbJobs.delete(cacheKey);
+    });
+
+  pendingThumbJobs.set(cacheKey, job);
+  return job;
+}
+
+async function generateFileVideoThumbnail(resolvedPath, width) {
+  const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease`;
+  const seekArgs = [
+    '-hide_banner', '-loglevel', 'error',
+    '-ss', '1', '-i', resolvedPath,
+    '-frames:v', '1', '-vf', scaleFilter,
+    '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+  ];
+  try {
+    return await runFfmpegFrameCapture(seekArgs, 4000);
+  } catch (_) {
+    const startArgs = [
+      '-hide_banner', '-loglevel', 'error',
+      '-i', resolvedPath,
+      '-frames:v', '1', '-vf', scaleFilter,
+      '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+    ];
+    return await runFfmpegFrameCapture(startArgs, 4000);
+  }
+}
+
+async function generateRtspThumbnail(rtspUrl, width) {
+  const scaleFilter = `scale=${width}:-2:force_original_aspect_ratio=decrease`;
+  const args = [
+    '-hide_banner', '-loglevel', 'error',
+    '-rtsp_transport', 'tcp',
+    '-i', rtspUrl,
+    '-frames:v', '1', '-vf', scaleFilter,
+    '-q:v', '5', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+  ];
+  return await runFfmpegFrameCapture(args, 5500);
 }
 
 function getConfiguredDeletePassword() {
@@ -794,6 +1032,7 @@ async function startServer() {
       nodeVersion: process.version,
       port: PORT,
       maxUploadMb: 2048,
+      ffmpegAvailable: Boolean(FFMPEG_BIN),
       simulatorAttached: true,
       authRequired: Boolean(configuredPass),
       authValid: authValid,
@@ -817,6 +1056,7 @@ async function startServer() {
     }
     res.json({
       success: true,
+      ffmpegAvailable: Boolean(FFMPEG_BIN),
       authRequired: Boolean(configuredPass),
       authValid: true,
       defaultDir: typeof fileBrowserConfig.defaultDir === 'string' ? fileBrowserConfig.defaultDir.trim() : '',
@@ -1001,6 +1241,94 @@ async function startServer() {
     '.mp3', '.wav', '.aac', '.flac', '.ogg', '.m4a',
     '.txt', '.log', '.json', '.srt', '.vtt',
   ]);
+
+  app.get('/api/fs/thumbnail', async (req, res) => {
+    if (!FFMPEG_BIN) {
+      return res.status(503).json({ error: 'FFmpeg is not available on this server' });
+    }
+    const rawPath = req.query.path ? String(req.query.path) : '';
+    if (!rawPath) return res.status(400).json({ error: 'Missing file path' });
+    const resolvedPath = path.resolve(rawPath);
+    if (!VIDEO_THUMB_EXTS.has(path.extname(resolvedPath).toLowerCase())) {
+      return res.status(415).json({ error: 'Thumbnail is not supported for this file type' });
+    }
+    try {
+      if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+        return res.status(404).json({ error: 'File not found' });
+      }
+      const st = fs.statSync(resolvedPath);
+      const width = normalizeThumbWidth(req.query.w || req.query.width);
+      const cacheKey = `file:${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}|w=${width}`;
+      const buf = await getOrGenerateThumbnail(cacheKey, 0, () =>
+        generateFileVideoThumbnail(resolvedPath, width)
+      );
+      res.set({
+        'Content-Type': 'image/jpeg',
+        'Cache-Control': 'private, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.send(buf);
+    } catch (_) {
+      res.status(502).json({ error: 'Failed to generate video thumbnail' });
+    }
+  });
+
+  app.post('/api/fs/thumbnail', async (req, res) => {
+    if (!FFMPEG_BIN) {
+      return res.status(503).json({ error: 'FFmpeg is not available on this server' });
+    }
+    const width = normalizeThumbWidth(req.body?.width || req.body?.w);
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const rawPath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+
+    if (rawUrl) {
+      if (!isValidRtspUrl(rawUrl)) {
+        return res.status(400).json({ error: 'Only rtsp:// and rtsps:// stream URLs are supported' });
+      }
+      try {
+        const urlHash = crypto.createHash('sha256').update(rawUrl).digest('hex');
+        const cacheKey = `rtsp:${urlHash}|w=${width}`;
+        const buf = await getOrGenerateThumbnail(cacheKey, RTSP_THUMB_TTL_MS, () =>
+          generateRtspThumbnail(rawUrl, width)
+        );
+        res.set({
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.send(buf);
+      } catch (_) {
+        return res.status(502).json({ error: 'Failed to capture RTSP thumbnail' });
+      }
+    }
+
+    if (rawPath) {
+      const resolvedPath = path.resolve(rawPath);
+      if (!VIDEO_THUMB_EXTS.has(path.extname(resolvedPath).toLowerCase())) {
+        return res.status(415).json({ error: 'Thumbnail is not supported for this file type' });
+      }
+      try {
+        if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+          return res.status(404).json({ error: 'File not found' });
+        }
+        const st = fs.statSync(resolvedPath);
+        const cacheKey = `file:${resolvedPath}|${st.size}|${Math.floor(st.mtimeMs)}|w=${width}`;
+        const buf = await getOrGenerateThumbnail(cacheKey, 0, () =>
+          generateFileVideoThumbnail(resolvedPath, width)
+        );
+        res.set({
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'private, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.send(buf);
+      } catch (_) {
+        return res.status(502).json({ error: 'Failed to generate video thumbnail' });
+      }
+    }
+
+    return res.status(400).json({ error: 'Missing path or RTSP url' });
+  });
 
   app.get('/api/fs/preview', (req, res) => {
     const rawPath = req.query.path ? String(req.query.path) : '';

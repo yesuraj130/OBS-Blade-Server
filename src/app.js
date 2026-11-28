@@ -309,6 +309,8 @@ const el = {
 let wakeLockSentinel = null;
 
 let fileServerMaxUploadMb = 2048;
+let fileServerFfmpegAvailable = false;
+let fileServerStatusChecked = false;
 
 function getConfiguredDefaults() {
   const cfg = window.OBS_BLADE_CONFIG || {};
@@ -420,13 +422,21 @@ async function checkFileBrowserStatus(customUrl, password) {
     if (typeof data.maxUploadMb === 'number' && data.maxUploadMb > 0) {
       fileServerMaxUploadMb = data.maxUploadMb;
     }
+    const prevFfmpeg = fileServerFfmpegAvailable;
+    fileServerFfmpegAvailable = Boolean(data.ffmpegAvailable);
+    fileServerStatusChecked = true;
     if (data.authValid === false) {
       showGlobalNotice(`⚠️ Connected to OBS, but File Browser password did not match.`, true);
     } else {
       console.log('[File Server] Verified connection to', fileUrl);
       showGlobalNotice(`✓ Connected to OBS & File Browser server`, false);
+      if (fileServerFfmpegAvailable && !prevFfmpeg && Array.isArray(state.sceneItems) && state.sceneItems.length > 0) {
+        retryPendingVideoCameraThumbnails();
+      }
     }
   } catch (err) {
+    fileServerFfmpegAvailable = false;
+    fileServerStatusChecked = true;
     console.warn('[File Server Notice]', err.message);
     showGlobalNotice(`Notice: Connected to OBS. File Browser server unreachable at ${fileUrl} (media uploads disabled).`, false, 6000);
   }
@@ -967,7 +977,15 @@ function setupObsEvents() {
   const handleSceneItemsEvent = () => {
     loadSourcesForScene(state.selectedCategoryScene);
   };
-  state.obs.on('SceneItemEnableStateChanged', handleSceneItemsEvent);
+  state.obs.on('SceneItemEnableStateChanged', (data) => {
+    if (data?.sceneItemEnabled && Array.isArray(state.sceneItems)) {
+      const matched = state.sceneItems.find((i) => i.sceneItemId === data.sceneItemId);
+      if (matched?.sourceName) {
+        scheduleSourceThumbnailRefresh(matched.sourceName, data.sceneName, matched.sceneItemId, 600);
+      }
+    }
+    loadSourcesForScene(state.selectedCategoryScene);
+  });
   state.obs.on('SceneItemCreated', handleSceneItemsEvent);
   state.obs.on('SceneItemRemoved', handleSceneItemsEvent);
   state.obs.on('SceneItemListReindexed', handleSceneItemsEvent);
@@ -1660,6 +1678,8 @@ function setupEventListeners() {
             newInputName: newName,
           });
           thumbnailCache.delete(activeRenameTarget.name);
+          deletePersistedSourceThumb(activeRenameTarget.name);
+          sessionFallbackRefreshed.delete(activeRenameTarget.name);
           loadSourcesForScene(activeRenameTarget.sceneName || state.selectedCategoryScene);
         }
         closeRenameModal();
@@ -3062,9 +3082,417 @@ function renderCategoryGrid() {
 // 5. Load and Render Sources in Pure Black List
 // In-memory cache for source thumbnails: sourceName -> { dataUrl, isError, timestamp }
 const thumbnailCache = new Map();
+// Persistent last-good-frame localStorage cache for video & camera sources (tiny 96px JPEGs)
+const SOURCE_THUMBS_STORAGE_KEY = 'obs_blade_source_thumbs_v1';
+const SOURCE_THUMBS_MAX_ENTRIES = 60;
+const sessionFallbackRefreshed = new Set();
+const pendingFallbackThumbFetches = new Map();
+const pendingVisibilityRefreshTimers = new Map();
+let blackDetectCanvas = null;
 // Cache of uncropped base source dimensions: sourceName -> { origW, origH }
 const sourceBaseSizeCache = new Map();
 let ptzScreenshotTrimCanvas = null;
+
+function readPersistedSourceThumbs() {
+  try {
+    const raw = localStorage.getItem(SOURCE_THUMBS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writePersistedSourceThumbs(mapObj) {
+  try {
+    const entries = Object.entries(mapObj).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
+    const trimmed = Object.fromEntries(entries.slice(0, SOURCE_THUMBS_MAX_ENTRIES));
+    localStorage.setItem(SOURCE_THUMBS_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch (_) {}
+}
+
+function getPersistedSourceThumb(sourceName) {
+  if (!sourceName) return '';
+  const all = readPersistedSourceThumbs();
+  const rec = all[sourceName];
+  return rec && typeof rec.dataUrl === 'string' && rec.dataUrl.startsWith('data:image/') ? rec.dataUrl : '';
+}
+
+function savePersistedSourceThumb(sourceName, dataUrl) {
+  if (!sourceName || !dataUrl || !dataUrl.startsWith('data:image/')) return;
+  const all = readPersistedSourceThumbs();
+  all[sourceName] = { dataUrl, ts: Date.now() };
+  writePersistedSourceThumbs(all);
+}
+
+function deletePersistedSourceThumb(sourceName) {
+  if (!sourceName) return;
+  const all = readPersistedSourceThumbs();
+  if (sourceName in all) {
+    delete all[sourceName];
+    writePersistedSourceThumbs(all);
+  }
+}
+
+async function downscaleDataUrlToThumb(dataUrl, maxWidth = 96) {
+  if (!dataUrl || dataUrl.startsWith('data:image/svg')) return dataUrl;
+  try {
+    const img = await loadImageElement(dataUrl);
+    const natW = img.naturalWidth || 0;
+    const natH = img.naturalHeight || 0;
+    if (!natW || !natH) return dataUrl;
+    if (natW <= maxWidth && dataUrl.length <= 16000) return dataUrl;
+    const scale = Math.min(1, maxWidth / natW);
+    const w = Math.max(1, Math.round(natW * scale));
+    const h = Math.max(1, Math.round(natH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return dataUrl;
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL('image/jpeg', 0.8);
+  } catch (_) {
+    return dataUrl;
+  }
+}
+
+async function isImageDataMostlyBlack(dataUrl) {
+  if (!dataUrl || dataUrl.startsWith('data:image/svg')) return false;
+  try {
+    const img = await loadImageElement(dataUrl);
+    const natW = img.naturalWidth || 0;
+    const natH = img.naturalHeight || 0;
+    if (!natW || !natH) return true;
+    if (!blackDetectCanvas) {
+      blackDetectCanvas = document.createElement('canvas');
+      blackDetectCanvas.width = 24;
+      blackDetectCanvas.height = 24;
+    }
+    const ctx = blackDetectCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.clearRect(0, 0, 24, 24);
+    ctx.drawImage(img, 0, 0, 24, 24);
+    const data = ctx.getImageData(0, 0, 24, 24).data;
+    let maxLuma = 0;
+    let sumLuma = 0;
+    const pixelCount = 24 * 24;
+    for (let i = 0; i < data.length; i += 4) {
+      const luma = Math.max(data[i], data[i + 1], data[i + 2]);
+      if (luma > maxLuma) maxLuma = luma;
+      sumLuma += luma;
+    }
+    const avgLuma = sumLuma / pixelCount;
+    return maxLuma <= 18 && avgLuma <= 8;
+  } catch (_) {
+    return false;
+  }
+}
+
+function blobToThumbDataUrl(blob, maxWidth = 96) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const raw = typeof reader.result === 'string' ? reader.result : '';
+        if (!raw) return resolve('');
+        const small = await downscaleDataUrlToThumb(raw, maxWidth);
+        resolve(small);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read thumbnail blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function captureBrowserVideoThumbnail(filePath) {
+  return new Promise((resolve) => {
+    if (!filePath || typeof filePath !== 'string') return resolve('');
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.crossOrigin = 'anonymous';
+
+    let settled = false;
+    const cleanup = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.onloadedmetadata = null;
+      video.onseeked = null;
+      video.onerror = null;
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch (_) {}
+      resolve(result || '');
+    };
+
+    const timer = setTimeout(() => cleanup(''), 5500);
+
+    video.onloadedmetadata = () => {
+      try {
+        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+        const seekTo = dur > 0 ? Math.min(1, dur * 0.1) : 0;
+        if (seekTo > 0.05) {
+          video.currentTime = seekTo;
+        } else {
+          video.currentTime = 0;
+        }
+      } catch (_) {
+        cleanup('');
+      }
+    };
+
+    video.onseeked = () => {
+      try {
+        const vw = video.videoWidth || 0;
+        const vh = video.videoHeight || 0;
+        if (!vw || !vh) return cleanup('');
+        const scale = Math.min(1, 96 / vw);
+        const w = Math.max(1, Math.round(vw * scale));
+        const h = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return cleanup('');
+        ctx.drawImage(video, 0, 0, w, h);
+        cleanup(canvas.toDataURL('image/jpeg', 0.8));
+      } catch (_) {
+        cleanup('');
+      }
+    };
+
+    video.onerror = () => cleanup('');
+
+    let url = getFileServerApiUrl(`/api/fs/preview?path=${encodeURIComponent(filePath)}`);
+    const pw = getFileServerPassword();
+    if (pw) url += `&password=${encodeURIComponent(pw)}`;
+    video.src = url;
+  });
+}
+
+function splitGstreamerPipelineSegments(pipeline) {
+  const segments = [];
+  let current = '';
+  let quote = '';
+  for (let i = 0; i < pipeline.length; i++) {
+    const ch = pipeline[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === '!') {
+      segments.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function readGstreamerAttr(segment, attrName) {
+  const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s]+))`, 'i');
+  const m = segment.match(re);
+  if (!m) return '';
+  return (m[1] ?? m[2] ?? m[3] ?? '').trim();
+}
+
+function extractMediaTargetFromGstreamerPipeline(pipeline) {
+  if (typeof pipeline !== 'string' || !pipeline.trim()) return { rtspUrl: '', localFile: '' };
+  const isRtsp = (v) => typeof v === 'string' && /^rtsps?:\/\//i.test(v.trim());
+  const segments = splitGstreamerPipelineSegments(pipeline);
+
+  for (const seg of segments) {
+    const firstToken = (seg.split(/\s+/)[0] || '').toLowerCase();
+    if (firstToken === 'rtspsrc') {
+      const loc = readGstreamerAttr(seg, 'location') || readGstreamerAttr(seg, 'uri');
+      if (isRtsp(loc)) {
+        const userId = readGstreamerAttr(seg, 'user-id');
+        const userPw = readGstreamerAttr(seg, 'user-pw');
+        if (userId) {
+          try {
+            const parsed = new URL(loc);
+            if (!parsed.username) {
+              parsed.username = userId;
+              if (userPw) parsed.password = userPw;
+              return { rtspUrl: parsed.toString(), localFile: '' };
+            }
+          } catch (_) {}
+        }
+        return { rtspUrl: loc, localFile: '' };
+      }
+    } else if (firstToken === 'uridecodebin' || firstToken === 'uridecodebin3' || firstToken === 'playbin') {
+      const uri = readGstreamerAttr(seg, 'uri');
+      if (isRtsp(uri)) return { rtspUrl: uri, localFile: '' };
+      if (/^file:\/\//i.test(uri)) {
+        try {
+          let filePath = decodeURIComponent(new URL(uri).pathname);
+          if (/^\/[a-zA-Z]:\//.test(filePath)) filePath = filePath.slice(1);
+          if (filePath) return { rtspUrl: '', localFile: filePath };
+        } catch (_) {}
+      }
+    } else if (firstToken === 'filesrc') {
+      const loc = readGstreamerAttr(seg, 'location');
+      if (loc) return { rtspUrl: '', localFile: loc };
+    }
+  }
+
+  const anyLoc = readGstreamerAttr(pipeline, 'location') || readGstreamerAttr(pipeline, 'uri');
+  if (isRtsp(anyLoc)) return { rtspUrl: anyLoc, localFile: '' };
+  const bareRtsp = pipeline.match(/\brtsps?:\/\/[^\s"'!]+/i);
+  if (bareRtsp) return { rtspUrl: bareRtsp[0].trim(), localFile: '' };
+
+  return { rtspUrl: '', localFile: '' };
+}
+
+function extractMediaTargetFromObsSettings(settings) {
+  if (!settings || typeof settings !== 'object') return { rtspUrl: '', localFile: '' };
+  const isRtsp = (v) => typeof v === 'string' && /^rtsps?:\/\//i.test(v.trim());
+
+  if (settings.is_local_file === false && isRtsp(settings.input)) {
+    return { rtspUrl: settings.input.trim(), localFile: '' };
+  }
+  if (isRtsp(settings.input)) {
+    return { rtspUrl: settings.input.trim(), localFile: '' };
+  }
+  if (typeof settings.pipeline === 'string' && settings.pipeline.trim()) {
+    const gstTarget = extractMediaTargetFromGstreamerPipeline(settings.pipeline);
+    if (gstTarget.rtspUrl || gstTarget.localFile) return gstTarget;
+  }
+  if (settings.override_internal_pipeline && typeof settings.internal_pipeline === 'string' && settings.internal_pipeline.trim()) {
+    const gstInternalTarget = extractMediaTargetFromGstreamerPipeline(settings.internal_pipeline);
+    if (gstInternalTarget.rtspUrl || gstInternalTarget.localFile) return gstInternalTarget;
+  }
+  if (Array.isArray(settings.playlist)) {
+    for (const entry of settings.playlist) {
+      const val = typeof entry?.value === 'string' ? entry.value.trim() : '';
+      if (isRtsp(val)) return { rtspUrl: val, localFile: '' };
+      if (val) return { rtspUrl: '', localFile: val };
+    }
+  }
+  const localFile =
+    (typeof settings.local_file === 'string' && settings.local_file.trim()) ||
+    (typeof settings.file === 'string' && settings.file.trim()) ||
+    '';
+  return { rtspUrl: '', localFile };
+}
+
+function fetchFallbackVideoOrRtspThumbnail(sourceName) {
+  if (!sourceName) return Promise.resolve('');
+  if (pendingFallbackThumbFetches.has(sourceName)) {
+    return pendingFallbackThumbFetches.get(sourceName);
+  }
+
+  const job = (async () => {
+    try {
+      const settingsRes = await state.obs.call('GetInputSettings', { inputName: sourceName });
+      const { rtspUrl, localFile } = extractMediaTargetFromObsSettings(settingsRes?.inputSettings);
+      const filePw = getFileServerPassword();
+      const headers = filePw ? { Authorization: `Bearer ${filePw}` } : {};
+
+      if (rtspUrl) {
+        if (!fileServerFfmpegAvailable) return '';
+        const res = await fetch(getFileServerApiUrl('/api/fs/thumbnail'), {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: rtspUrl, width: 160 }),
+        });
+        if (!res.ok) return '';
+        const blob = await res.blob();
+        return await blobToThumbDataUrl(blob, 96);
+      }
+
+      if (localFile) {
+        if (fileServerFfmpegAvailable) {
+          const res = await fetch(
+            getFileServerApiUrl(`/api/fs/thumbnail?path=${encodeURIComponent(localFile)}&w=160`),
+            { headers }
+          );
+          if (res.ok) {
+            const blob = await res.blob();
+            const thumb = await blobToThumbDataUrl(blob, 96);
+            if (thumb) return thumb;
+          }
+        }
+        return await captureBrowserVideoThumbnail(localFile);
+      }
+      return '';
+    } catch (_) {
+      return '';
+    }
+  })().finally(() => {
+    pendingFallbackThumbFetches.delete(sourceName);
+  });
+
+  pendingFallbackThumbFetches.set(sourceName, job);
+  return job;
+}
+
+function applyThumbToSourceRows(sourceName, dataUrl) {
+  if (!sourceName || !dataUrl) return;
+  document
+    .querySelectorAll(`[data-source-name="${CSS.escape(sourceName)}"] .source-thumb-img`)
+    .forEach((imgEl) => {
+      imgEl.src = dataUrl;
+      imgEl.style.display = 'block';
+      const fallbackEl = imgEl.parentElement?.querySelector('.source-type-icon-fallback');
+      if (fallbackEl) fallbackEl.style.display = 'none';
+    });
+}
+
+function scheduleSourceThumbnailRefresh(sourceName, sceneName, sceneItemId, delayMs = 600) {
+  if (!sourceName) return;
+  thumbnailCache.delete(sourceName);
+  const existingTimer = pendingVisibilityRefreshTimers.get(sourceName);
+  if (existingTimer) clearTimeout(existingTimer);
+  const timer = setTimeout(() => {
+    pendingVisibilityRefreshTimers.delete(sourceName);
+    if (state.obsStatus !== 'connected') return;
+    const item = (state.sceneItems || []).find((i) => i.sourceName === sourceName);
+    if (!item || !item.sceneItemEnabled) return;
+    const category = getSourceTypeCategory(item);
+    document
+      .querySelectorAll(`[data-source-name="${CSS.escape(sourceName)}"] .source-thumb-img`)
+      .forEach((imgEl) => {
+        const fallbackEl = imgEl.parentElement?.querySelector('.source-type-icon-fallback');
+        if (fallbackEl) {
+          loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, sceneName || getCurrentTargetScene(), sceneItemId ?? item.sceneItemId);
+        }
+      });
+  }, delayMs);
+  pendingVisibilityRefreshTimers.set(sourceName, timer);
+}
+
+function retryPendingVideoCameraThumbnails() {
+  if (!Array.isArray(state.sceneItems)) return;
+  const scene = getCurrentTargetScene();
+  state.sceneItems.forEach((item) => {
+    const category = getSourceTypeCategory(item);
+    if (category !== 'video' && category !== 'camera') return;
+    if (sessionFallbackRefreshed.has(item.sourceName)) return;
+    const cached = thumbnailCache.get(item.sourceName);
+    if (cached && cached.dataUrl && !cached.isPersisted) return;
+    document
+      .querySelectorAll(`[data-source-name="${CSS.escape(item.sourceName)}"] .source-thumb-img`)
+      .forEach((imgEl) => {
+        const fallbackEl = imgEl.parentElement?.querySelector('.source-type-icon-fallback');
+        if (fallbackEl) {
+          loadSourceThumbnail(item.sourceName, category, imgEl, fallbackEl, scene, item.sceneItemId);
+        }
+      });
+  });
+}
 
 function isConnectedToLocalSimulator() {
   try {
@@ -3319,6 +3747,8 @@ function getSourceTypeCategory(item) {
     kind.includes('dshow') ||
     kind.includes('v4l2') ||
     kind.includes('av_capture') ||
+    kind === 'gstreamer-source' ||
+    kind === 'gstreamer-source-video' ||
     name.includes('cam') ||
     name.includes('camera') ||
     name.includes('webcam')
@@ -3439,8 +3869,10 @@ function getTypeIconSvg(category) {
 }
 
 /**
- * Load source thumbnail dynamically via OBS WebSocket GetSourceScreenshot
- * Falls back to generic category icon if unavailable or error
+ * Load source thumbnail dynamically via OBS WebSocket GetSourceScreenshot.
+ * For video & camera sources, detects solid-black frames when hidden/inactive,
+ * preserves the last non-black frame in localStorage, and falls back to FFmpeg
+ * (RTSP/video) or browser <video> preview once per session before using the SVG icon.
  */
 async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, sceneName = null, sceneItemId = null) {
   // Audio sources don't produce visual frames; immediately show fallback icon
@@ -3450,44 +3882,94 @@ async function loadSourceThumbnail(sourceName, category, imgEl, fallbackEl, scen
     return;
   }
 
-  const now = Date.now();
-  const cached = thumbnailCache.get(sourceName);
-  if (cached && now - cached.timestamp < 30000) {
-    if (cached.dataUrl) {
-      imgEl.src = cached.dataUrl;
+  const isVideoOrCamera = category === 'video' || category === 'camera';
+  const showThumb = (dataUrl) => {
+    imgEl.src = dataUrl;
+    imgEl.onload = () => {
       imgEl.style.display = 'block';
       fallbackEl.style.display = 'none';
-      return;
-    } else if (cached.isError) {
+    };
+    imgEl.onerror = () => {
       imgEl.style.display = 'none';
       fallbackEl.style.display = 'flex';
+    };
+  };
+  const showFallback = () => {
+    imgEl.style.display = 'none';
+    fallbackEl.style.display = 'flex';
+  };
+
+  const now = Date.now();
+  const cached = thumbnailCache.get(sourceName);
+  const persistedThumb = isVideoOrCamera ? getPersistedSourceThumb(sourceName) : '';
+
+  if (cached && now - cached.timestamp < 30000) {
+    if (cached.dataUrl) {
+      showThumb(cached.dataUrl);
+      return;
+    } else if (cached.isError) {
+      if (persistedThumb) {
+        showThumb(persistedThumb);
+      } else {
+        showFallback();
+      }
       return;
     }
   }
 
+  // Immediately show persisted last-good frame while fetching fresh frame in background
+  if (persistedThumb) {
+    showThumb(persistedThumb);
+  }
+
+  const runVideoCameraFallback = async () => {
+    if (!isVideoOrCamera) {
+      thumbnailCache.set(sourceName, { isError: true, timestamp: now });
+      showFallback();
+      return;
+    }
+
+    // Wait for initial File Browser status check before marking session fallback complete
+    const alreadyTried = sessionFallbackRefreshed.has(sourceName);
+    if (!alreadyTried && (fileServerStatusChecked || fileServerFfmpegAvailable)) {
+      sessionFallbackRefreshed.add(sourceName);
+      const fallbackUrl = await fetchFallbackVideoOrRtspThumbnail(sourceName);
+      if (fallbackUrl && !(await isImageDataMostlyBlack(fallbackUrl))) {
+        thumbnailCache.set(sourceName, { dataUrl: fallbackUrl, timestamp: Date.now() });
+        savePersistedSourceThumb(sourceName, fallbackUrl);
+        applyThumbToSourceRows(sourceName, fallbackUrl);
+        return;
+      }
+    }
+
+    if (persistedThumb) {
+      thumbnailCache.set(sourceName, { dataUrl: persistedThumb, isPersisted: true, timestamp: Date.now() });
+      showThumb(persistedThumb);
+    } else {
+      thumbnailCache.set(sourceName, { isError: true, timestamp: Date.now() });
+      showFallback();
+    }
+  };
+
   try {
     const res = await fetchCroppedSourceScreenshot(sourceName, 96, { sceneName, sceneItemId });
     if (res && res.dataUrl) {
-      thumbnailCache.set(sourceName, { dataUrl: res.dataUrl, timestamp: now });
-      imgEl.src = res.dataUrl;
-      imgEl.onload = () => {
-        imgEl.style.display = 'block';
-        fallbackEl.style.display = 'none';
-      };
-      imgEl.onerror = () => {
-        imgEl.style.display = 'none';
-        fallbackEl.style.display = 'flex';
-      };
+      if (isVideoOrCamera && (await isImageDataMostlyBlack(res.dataUrl))) {
+        await runVideoCameraFallback();
+        return;
+      }
+      thumbnailCache.set(sourceName, { dataUrl: res.dataUrl, timestamp: Date.now() });
+      if (isVideoOrCamera) {
+        const tiny = await downscaleDataUrlToThumb(res.dataUrl, 96);
+        savePersistedSourceThumb(sourceName, tiny);
+      }
+      showThumb(res.dataUrl);
     } else {
-      thumbnailCache.set(sourceName, { isError: true, timestamp: now });
-      imgEl.style.display = 'none';
-      fallbackEl.style.display = 'flex';
+      await runVideoCameraFallback();
     }
   } catch (err) {
     // If OBS reports error (source offline, audio-only, or inactive), gracefully fall back
-    thumbnailCache.set(sourceName, { isError: true, timestamp: now });
-    imgEl.style.display = 'none';
-    fallbackEl.style.display = 'flex';
+    await runVideoCameraFallback();
   }
 }
 
@@ -3597,6 +4079,10 @@ function renderSourcesList(sceneName, items) {
           sceneItemEnabled: next,
         });
         item.sceneItemEnabled = next;
+        if (next) {
+          thumbnailCache.delete(item.sourceName);
+          scheduleSourceThumbnailRefresh(item.sourceName, sceneName, item.sceneItemId, 600);
+        }
         renderSourcesList(sceneName, items);
       } catch (err) {
         console.error(err);
@@ -3886,19 +4372,19 @@ async function fetchFullPreviewFrame(sourceName, isSilentAuto = false) {
       if (el.fullPreviewStatusText) {
         el.fullPreviewStatusText.textContent = isSilentAuto ? 'LIVE (5 FPS)' : 'LATEST FRAME';
       }
-      // Update cache
-      thumbnailCache.set(sourceName, { dataUrl: res.dataUrl, timestamp: Date.now() });
-
-      // Update thumbnail img in source list if present
-      const listThumbs = document.querySelectorAll(
-        `[data-source-name="${CSS.escape(sourceName)}"] .source-thumb-img`
-      );
-      listThumbs.forEach((img) => {
-        img.src = res.dataUrl;
-        img.style.display = 'block';
-        const fallback = img.parentElement?.querySelector('.source-type-icon-fallback');
-        if (fallback) fallback.style.display = 'none';
-      });
+      // Update cache (avoid overwriting good video/camera thumbnail with a solid-black hidden frame)
+      const targetCat = targetItem ? getSourceTypeCategory(targetItem) : 'generic';
+      const isVidOrCam = targetCat === 'video' || targetCat === 'camera';
+      const isBlackFrame = isVidOrCam ? await isImageDataMostlyBlack(res.dataUrl) : false;
+      if (!isBlackFrame) {
+        thumbnailCache.set(sourceName, { dataUrl: res.dataUrl, timestamp: Date.now() });
+        if (isVidOrCam) {
+          downscaleDataUrlToThumb(res.dataUrl, 96).then((tiny) => {
+            savePersistedSourceThumb(sourceName, tiny);
+          });
+        }
+        applyThumbToSourceRows(sourceName, res.dataUrl);
+      }
     } else {
       throw new Error('No image data returned from OBS');
     }
@@ -5706,6 +6192,8 @@ async function applyEditMedia() {
 
     el.editMediaCurrentPath.textContent = newPath;
     thumbnailCache.delete(activeEditMediaSource);
+    deletePersistedSourceThumb(activeEditMediaSource);
+    sessionFallbackRefreshed.delete(activeEditMediaSource);
     loadSourcesForScene(state.selectedCategoryScene);
 
     if (state.isPreviewExpanded) {

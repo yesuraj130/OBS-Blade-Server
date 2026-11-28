@@ -273,6 +273,15 @@ svg { display: block; flex-shrink: 0; }
   object-fit: cover;
   display: block;
 }
+.item-badge img.vid-thumb-img {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+.item-badge img.vid-thumb-img.loaded {
+  opacity: 1;
+}
 .item-badge.file-video { background: #1565c0; }
 .item-badge.file-audio { background: #0277bd; }
 .item-badge.file-code { background: #1e88e5; }
@@ -1277,6 +1286,7 @@ svg { display: block; flex-shrink: 0; }
   var state = {
     password: (function () { try { return localStorage.getItem(PW_KEY) || ''; } catch (_) { return ''; } })(),
     authRequired: false,
+    ffmpegAvailable: false,
     platform: 'linux',
     currentDir: '__DRIVES__',
     parentDir: null,
@@ -1442,6 +1452,16 @@ svg { display: block; flex-shrink: 0; }
 
   function previewUrl(p) {
     var q = '/api/fs/preview?path=' + encodeURIComponent(p);
+    if (state.password) q += '&password=' + encodeURIComponent(state.password);
+    return q;
+  }
+
+  function videoThumbUrl(item) {
+    var q = '/api/fs/thumbnail?path=' + encodeURIComponent(item.path) + '&w=160';
+    if (item.mtime) {
+      var ts = new Date(item.mtime).getTime();
+      if (!isNaN(ts)) q += '&v=' + ts;
+    }
     if (state.password) q += '&password=' + encodeURIComponent(state.password);
     return q;
   }
@@ -1743,6 +1763,7 @@ svg { display: block; flex-shrink: 0; }
       var isCut = Boolean(cutMap[item.path]);
       var ext = (item.ext || '').toLowerCase();
       var isImg = !item.isDirectory && Boolean(IMG_EXTS[ext]);
+      var isVidThumb = !item.isDirectory && state.ffmpegAvailable && Boolean(VID_EXTS[ext]);
 
       var subLeft = item.isDrive
         ? 'Drive'
@@ -1751,12 +1772,18 @@ svg { display: block; flex-shrink: 0; }
           : formatSize(item.size);
       var dateText = formatDate(item.mtime);
 
+      var badgeInner = isImg
+        ? '<img loading="lazy" alt="" src="' + previewUrl(item.path) + '" />'
+        : isVidThumb
+          ? iconSvg(item) + '<img class="vid-thumb-img" loading="lazy" alt="" src="' + videoThumbUrl(item) + '" />'
+          : iconSvg(item);
+
       var card = document.createElement('div');
       if (state.viewMode === 'grid') {
         card.className = 'grid-card' + (isSelected ? ' selected' : '') + (isCut ? ' cut-dim' : '');
         card.innerHTML =
           '<span class="grid-check">' + (isSelected ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2"><polyline points="20 6 9 17 4 12"/></svg>' : '') + '</span>' +
-          '<div class="' + badgeClass(item) + '">' + (isImg ? '<img loading="lazy" alt="" src="' + previewUrl(item.path) + '" />' : iconSvg(item)) + '</div>' +
+          '<div class="' + badgeClass(item) + '">' + badgeInner + '</div>' +
           '<div class="grid-name"></div>' +
           '<div class="grid-sub"></div>';
         card.querySelector('.grid-name').textContent = item.name;
@@ -1765,7 +1792,7 @@ svg { display: block; flex-shrink: 0; }
         card.className = 'file-row' + (isSelected ? ' selected' : '') + (isCut ? ' cut-dim' : '');
         card.innerHTML =
           '<span class="row-check">' + (isSelected ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2"><polyline points="20 6 9 17 4 12"/></svg>' : '') + '</span>' +
-          '<div class="' + badgeClass(item) + '">' + (isImg ? '<img loading="lazy" alt="" src="' + previewUrl(item.path) + '" />' : iconSvg(item)) + '</div>' +
+          '<div class="' + badgeClass(item) + '">' + badgeInner + '</div>' +
           '<div class="row-main">' +
             '<div class="row-name"></div>' +
             '<div class="row-meta"><span class="row-sub"></span><span class="row-date"></span></div>' +
@@ -1773,6 +1800,14 @@ svg { display: block; flex-shrink: 0; }
         card.querySelector('.row-name').textContent = item.name;
         card.querySelector('.row-sub').textContent = subLeft;
         card.querySelector('.row-date').textContent = dateText;
+      }
+
+      if (isVidThumb) {
+        var vidImg = card.querySelector('.vid-thumb-img');
+        if (vidImg) {
+          vidImg.addEventListener('load', function () { vidImg.classList.add('loaded'); });
+          vidImg.addEventListener('error', function () { vidImg.remove(); });
+        }
       }
 
       // Tap badge/checkbox to toggle selection directly without opening
@@ -2322,6 +2357,7 @@ svg { display: block; flex-shrink: 0; }
           return;
         }
         state.password = pw;
+        state.ffmpegAvailable = Boolean(res.d.ffmpegAvailable);
         try { localStorage.setItem(PW_KEY, pw); } catch (_) {}
         applyServerDefaults(res.d);
         loginPass.value = '';
@@ -2607,6 +2643,7 @@ svg { display: block; flex-shrink: 0; }
     .then(function (r) { return r.json(); })
     .then(function (st) {
       state.authRequired = Boolean(st.authRequired);
+      state.ffmpegAvailable = Boolean(st.ffmpegAvailable);
       state.platform = st.platform || state.platform;
       if (st.authRequired && !st.authValid) {
         showLogin('');
