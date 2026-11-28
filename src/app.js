@@ -26,6 +26,10 @@ const state = {
   wakeLockEnabled: false,
   clientStudioModeControls: true,
   showSourceTypeInList: false,
+  enableSourceLock: false,
+  enableMediaPlayback: false,
+  enablePtz: false,
+  enableRenameSource: false,
   advancedOptionsEnabled: false,
   copiedTransform: null,
   activeEditTransform: null,
@@ -240,7 +244,11 @@ const el = {
   btnCancelConfirmDelete: document.getElementById('btn-cancel-confirm-delete'),
   btnExecuteConfirmDelete: document.getElementById('btn-execute-confirm-delete'),
 
-  // Advanced Options Controls
+  // Advanced Options & Feature Toggles
+  toggleSourceLock: document.getElementById('toggle-source-lock'),
+  toggleMediaPlayback: document.getElementById('toggle-media-playback'),
+  togglePtz: document.getElementById('toggle-ptz'),
+  toggleRenameSource: document.getElementById('toggle-rename-source'),
   toggleAdvancedOptions: document.getElementById('toggle-advanced-options'),
   btnClearThumbCache: document.getElementById('btn-clear-thumb-cache'),
   btnClearAllCache: document.getElementById('btn-clear-all-cache'),
@@ -580,6 +588,18 @@ function loadSavedPreferences() {
 
     const rawShowSourceType = localStorage.getItem('obs_blade_show_source_type_in_list');
     state.showSourceTypeInList = rawShowSourceType === 'true'; // Default disabled
+
+    const rawSourceLock = localStorage.getItem('obs_blade_enable_source_lock');
+    state.enableSourceLock = rawSourceLock === 'true'; // Default disabled
+
+    const rawMediaPlayback = localStorage.getItem('obs_blade_enable_media_playback');
+    state.enableMediaPlayback = rawMediaPlayback === 'true'; // Default disabled
+
+    const rawPtz = localStorage.getItem('obs_blade_enable_ptz');
+    state.enablePtz = rawPtz === 'true'; // Default disabled
+
+    const rawRenameSource = localStorage.getItem('obs_blade_enable_rename_source');
+    state.enableRenameSource = rawRenameSource === 'true'; // Default disabled
 
     const rawAdvanced = localStorage.getItem('obs_blade_advanced_options');
     state.advancedOptionsEnabled = rawAdvanced === 'true'; // Default disabled
@@ -1592,6 +1612,62 @@ function setupEventListeners() {
       if (target) {
         renderSourcesList(target, state.sceneItems);
       }
+    });
+  }
+
+  if (el.toggleSourceLock) {
+    el.toggleSourceLock.addEventListener('change', (e) => {
+      state.enableSourceLock = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_enable_source_lock',
+          String(state.enableSourceLock)
+        );
+      } catch (_) {}
+
+      const target =
+        state.selectedCategoryScene === '__CURRENT__'
+          ? getCurrentTargetScene()
+          : state.selectedCategoryScene;
+      if (target) {
+        renderSourcesList(target, state.sceneItems);
+      }
+    });
+  }
+
+  if (el.toggleMediaPlayback) {
+    el.toggleMediaPlayback.addEventListener('change', (e) => {
+      state.enableMediaPlayback = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_enable_media_playback',
+          String(state.enableMediaPlayback)
+        );
+      } catch (_) {}
+    });
+  }
+
+  if (el.togglePtz) {
+    el.togglePtz.addEventListener('change', (e) => {
+      state.enablePtz = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_enable_ptz',
+          String(state.enablePtz)
+        );
+      } catch (_) {}
+    });
+  }
+
+  if (el.toggleRenameSource) {
+    el.toggleRenameSource.addEventListener('change', (e) => {
+      state.enableRenameSource = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_enable_rename_source',
+          String(state.enableRenameSource)
+        );
+      } catch (_) {}
     });
   }
 
@@ -2965,12 +3041,14 @@ function openSourceContextMenu(x, y, sceneName, item) {
     });
   }
 
-  // Rename Source: Available for ALL users
-  menuItems.push({
-    label: 'Rename Source',
-    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`,
-    onClick: () => openRenameModal({ type: 'source', name: item.sourceName, sceneName }),
-  });
+  // Rename Source: Controlled by Rename Source toggle
+  if (state.enableRenameSource) {
+    menuItems.push({
+      label: 'Rename Source',
+      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`,
+      onClick: () => openRenameModal({ type: 'source', name: item.sourceName, sceneName }),
+    });
+  }
 
   // Open Filters: Available for ALL users
   menuItems.push({
@@ -2986,16 +3064,17 @@ function openSourceContextMenu(x, y, sceneName, item) {
     onClick: () => requestToggleSceneItemVisibility(sceneName, item),
   });
 
-  // Advanced only: Media Playback, Lock/Unlock, Move Up/Down, PTZ, Edit Transform, Edit Source, Add Source, Remove
-  if (state.advancedOptionsEnabled) {
-    menuItems.push({ divider: true });
-    if (isPlayable) {
-      menuItems.push({
-        label: 'Media Playback Controls',
-        icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
-        onClick: () => openMediaPlaybackModal(item, sceneName),
-      });
-    }
+  // Media Playback Controls: Controlled by Media Playback Controls toggle
+  if (isPlayable && state.enableMediaPlayback) {
+    menuItems.push({
+      label: 'Media Playback Controls',
+      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
+      onClick: () => openMediaPlaybackModal(item, sceneName),
+    });
+  }
+
+  // Lock / Unlock Source: Controlled by Lock / Unlock Source toggle
+  if (state.enableSourceLock) {
     menuItems.push({
       label: item.sceneItemLocked ? 'Unlock Source' : 'Lock Source',
       icon: item.sceneItemLocked
@@ -3003,6 +3082,20 @@ function openSourceContextMenu(x, y, sceneName, item) {
         : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
       onClick: () => toggleSceneItemLock(sceneName, item),
     });
+  }
+
+  // Pan & Zoom (PTZ): Controlled by Pan & Zoom (PTZ) toggle
+  if (state.enablePtz) {
+    menuItems.push({
+      label: 'Pan & Zoom (PTZ)',
+      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>`,
+      onClick: () => openPtzModal(sceneName, item),
+    });
+  }
+
+  // Advanced only: Move Up/Down, Edit Transform, Edit Source, Add Source, Remove
+  if (state.advancedOptionsEnabled) {
+    menuItems.push({ divider: true });
     const itemIdx = Array.isArray(state.sceneItems)
       ? state.sceneItems.findIndex((i) => i.sceneItemId === item.sceneItemId)
       : -1;
@@ -3020,11 +3113,6 @@ function openSourceContextMenu(x, y, sceneName, item) {
         onClick: () => reorderSceneItemByDelta(sceneName, item, -1),
       });
     }
-    menuItems.push({
-      label: 'Pan & Zoom (PTZ)',
-      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>`,
-      onClick: () => openPtzModal(sceneName, item),
-    });
     menuItems.push({
       label: 'Edit Transform',
       icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 3v18"/></svg>`,
@@ -4693,7 +4781,7 @@ function renderSourcesList(sceneName, items) {
       </div>
       <div class="source-right-actions">
         ${
-          state.advancedOptionsEnabled
+          state.enableSourceLock
             ? `<button type="button" class="btn-blade-lock ${isLocked ? 'locked' : ''}" title="${isLocked ? 'Unlock Source' : 'Lock Source'}" aria-label="${isLocked ? 'Unlock Source' : 'Lock Source'}">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
                   ${getLockIconInnerSvg(isLocked)}
@@ -7482,6 +7570,18 @@ function openSettingsModal() {
   }
   if (el.toggleShowSourceType) {
     el.toggleShowSourceType.checked = state.showSourceTypeInList;
+  }
+  if (el.toggleSourceLock) {
+    el.toggleSourceLock.checked = state.enableSourceLock;
+  }
+  if (el.toggleMediaPlayback) {
+    el.toggleMediaPlayback.checked = state.enableMediaPlayback;
+  }
+  if (el.togglePtz) {
+    el.togglePtz.checked = state.enablePtz;
+  }
+  if (el.toggleRenameSource) {
+    el.toggleRenameSource.checked = state.enableRenameSource;
   }
   if (el.toggleAdvancedOptions) {
     el.toggleAdvancedOptions.checked = state.advancedOptionsEnabled;
