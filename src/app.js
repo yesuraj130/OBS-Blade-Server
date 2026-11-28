@@ -3103,7 +3103,7 @@ function openSourceContextMenu(x, y, sceneName, item) {
     });
   }
 
-  // Advanced only: Move Up/Down, Edit Transform, Edit Source, Add Source, Remove
+  // Advanced only: Move Up/Down, Edit Transform, Edit Source, Remove
   if (state.advancedOptionsEnabled) {
     if (menuItems.length > 0) {
       menuItems.push({ divider: true });
@@ -3113,14 +3113,14 @@ function openSourceContextMenu(x, y, sceneName, item) {
       : -1;
     if (itemIdx !== -1 && itemIdx < state.sceneItems.length - 1) {
       menuItems.push({
-        label: 'Move Up (Bring Forward)',
+        label: 'Move Up',
         icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>`,
         onClick: () => reorderSceneItemByDelta(sceneName, item, 1),
       });
     }
     if (itemIdx > 0) {
       menuItems.push({
-        label: 'Move Down (Send Backward)',
+        label: 'Move Down',
         icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`,
         onClick: () => reorderSceneItemByDelta(sceneName, item, -1),
       });
@@ -3134,11 +3134,6 @@ function openSourceContextMenu(x, y, sceneName, item) {
       label: 'Edit Source',
       icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`,
       onClick: () => openMediaModal(item.sourceName, sceneName, item),
-    });
-    menuItems.push({
-      label: 'Add Source to Scene',
-      icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
-      onClick: () => openCreateSourceModal(),
     });
     menuItems.push({
       label: 'Remove from Scene',
@@ -4851,7 +4846,7 @@ function renderSourcesList(sceneName, items) {
         ${
           state.enableSourceFilters
             ? `<button type="button" class="btn-blade-filters ${hasFilters ? 'has-filters' : 'no-filters'}" title="${filterTitle}" aria-label="${filterTitle}">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
                   <circle cx="12" cy="8" r="4"/><circle cx="8" cy="15" r="4"/><circle cx="16" cy="15" r="4"/>
                 </svg>
               </button>`
