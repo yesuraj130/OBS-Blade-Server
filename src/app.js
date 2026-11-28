@@ -27,6 +27,7 @@ const state = {
   clientStudioModeControls: true,
   showSourceTypeInList: false,
   enableSourceLock: false,
+  enableSourceFilters: false,
   enableMediaPlayback: false,
   enablePtz: false,
   enableRenameSource: false,
@@ -246,6 +247,7 @@ const el = {
 
   // Advanced Options & Feature Toggles
   toggleSourceLock: document.getElementById('toggle-source-lock'),
+  toggleSourceFilters: document.getElementById('toggle-source-filters'),
   toggleMediaPlayback: document.getElementById('toggle-media-playback'),
   togglePtz: document.getElementById('toggle-ptz'),
   toggleRenameSource: document.getElementById('toggle-rename-source'),
@@ -591,6 +593,9 @@ function loadSavedPreferences() {
 
     const rawSourceLock = localStorage.getItem('obs_blade_enable_source_lock');
     state.enableSourceLock = rawSourceLock === 'true'; // Default disabled
+
+    const rawSourceFilters = localStorage.getItem('obs_blade_enable_source_filters');
+    state.enableSourceFilters = rawSourceFilters === 'true'; // Default disabled
 
     const rawMediaPlayback = localStorage.getItem('obs_blade_enable_media_playback');
     state.enableMediaPlayback = rawMediaPlayback === 'true'; // Default disabled
@@ -1005,6 +1010,8 @@ async function disconnectObs(isManual = true) {
   obsManualDisconnect = isManual;
   obsConnectSeq++;
   clearObsReconnectTimer();
+  sourceFilterCountCache.clear();
+  pendingSourceFilterChecks.clear();
   setObsStatus('disconnected');
   try {
     await state.obs.disconnect();
@@ -1190,6 +1197,10 @@ function setupObsEvents() {
   const handleFilterChanged = (data) => {
     if (data?.sourceName) {
       thumbnailCache.delete(data.sourceName);
+      sourceFilterCountCache.delete(data.sourceName);
+      if (state.enableSourceFilters) {
+        refreshSourceFilterBadge(data.sourceName, true);
+      }
     }
     if (activeFiltersTarget && activeFiltersTarget.name === data?.sourceName) {
       loadFiltersForTarget(activeFiltersTarget);
@@ -1622,6 +1633,26 @@ function setupEventListeners() {
         localStorage.setItem(
           'obs_blade_enable_source_lock',
           String(state.enableSourceLock)
+        );
+      } catch (_) {}
+
+      const target =
+        state.selectedCategoryScene === '__CURRENT__'
+          ? getCurrentTargetScene()
+          : state.selectedCategoryScene;
+      if (target) {
+        renderSourcesList(target, state.sceneItems);
+      }
+    });
+  }
+
+  if (el.toggleSourceFilters) {
+    el.toggleSourceFilters.addEventListener('change', (e) => {
+      state.enableSourceFilters = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_enable_source_filters',
+          String(state.enableSourceFilters)
         );
       } catch (_) {}
 
@@ -3043,13 +3074,6 @@ function openSourceContextMenu(x, y, sceneName, item) {
     });
   }
 
-  // Open Filters: Available for ALL users
-  menuItems.push({
-    label: 'Open Filters',
-    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><circle cx="8" cy="15" r="4"/><circle cx="16" cy="15" r="4"/></svg>`,
-    onClick: () => openFiltersModal({ type: 'source', name: item.sourceName, sceneName }),
-  });
-
   // Media Playback Controls: Controlled by Media Playback Controls toggle
   if (isPlayable && state.enableMediaPlayback) {
     menuItems.push({
@@ -3081,7 +3105,9 @@ function openSourceContextMenu(x, y, sceneName, item) {
 
   // Advanced only: Move Up/Down, Edit Transform, Edit Source, Add Source, Remove
   if (state.advancedOptionsEnabled) {
-    menuItems.push({ divider: true });
+    if (menuItems.length > 0) {
+      menuItems.push({ divider: true });
+    }
     const itemIdx = Array.isArray(state.sceneItems)
       ? state.sceneItems.findIndex((i) => i.sceneItemId === item.sceneItemId)
       : -1;
@@ -3128,6 +3154,8 @@ function openSourceContextMenu(x, y, sceneName, item) {
     });
   }
 
+  if (menuItems.length === 0) return;
+
   showContextMenu({
     x,
     y,
@@ -3172,6 +3200,10 @@ async function loadFiltersForTarget(target) {
   try {
     const res = await state.obs.call('GetSourceFilterList', { sourceName: target.name });
     const filters = res.filters || [];
+    if (target.type === 'source') {
+      sourceFilterCountCache.set(target.name, filters.length);
+      updateSourceRowFiltersInPlace(target.name, filters.length);
+    }
     renderFiltersList(target, filters);
   } catch (err) {
     el.filtersListContainer.innerHTML = `
@@ -3700,12 +3732,54 @@ function updateSourceRowLockInPlace(sceneItemId, locked) {
   const row = findSourceRowByItemId(sceneItemId);
   if (!row) return false;
   const btnLock = row.querySelector('.btn-blade-lock');
-  if (!btnLock) return true; // Lock button only shown when advanced options enabled
+  if (!btnLock) return true; // Lock button only shown when Lock / Unlock Source toggle enabled
   btnLock.classList.toggle('locked', !!locked);
   btnLock.title = locked ? 'Unlock Source' : 'Lock Source';
   const svg = btnLock.querySelector('svg');
   if (svg) svg.innerHTML = getLockIconInnerSvg(locked);
   return true;
+}
+
+const sourceFilterCountCache = new Map();
+const pendingSourceFilterChecks = new Set();
+
+function updateSourceRowFiltersInPlace(sourceName, filterCount) {
+  if (!el.sourcesListContainer || !sourceName) return;
+  const hasFilters = filterCount > 0;
+  const rows = el.sourcesListContainer.querySelectorAll('.source-item-row-blade');
+  rows.forEach((row) => {
+    if (row.getAttribute('data-source-name') !== sourceName) return;
+    const btnFilters = row.querySelector('.btn-blade-filters');
+    if (!btnFilters) return;
+    btnFilters.classList.toggle('has-filters', hasFilters);
+    btnFilters.classList.toggle('no-filters', !hasFilters);
+    const label = hasFilters
+      ? `Filters (${filterCount})`
+      : 'Filters (None)';
+    btnFilters.title = label;
+    btnFilters.setAttribute('aria-label', label);
+  });
+}
+
+async function refreshSourceFilterBadge(sourceName, force = false) {
+  if (!sourceName || state.obsStatus !== 'connected') return;
+  if (!force && sourceFilterCountCache.has(sourceName)) {
+    updateSourceRowFiltersInPlace(sourceName, sourceFilterCountCache.get(sourceName));
+    return;
+  }
+  if (pendingSourceFilterChecks.has(sourceName)) return;
+  pendingSourceFilterChecks.add(sourceName);
+  try {
+    const res = await state.obs.call('GetSourceFilterList', { sourceName });
+    const count = Array.isArray(res?.filters) ? res.filters.length : 0;
+    sourceFilterCountCache.set(sourceName, count);
+    updateSourceRowFiltersInPlace(sourceName, count);
+  } catch (_) {
+    sourceFilterCountCache.set(sourceName, 0);
+    updateSourceRowFiltersInPlace(sourceName, 0);
+  } finally {
+    pendingSourceFilterChecks.delete(sourceName);
+  }
 }
 
 async function requestToggleSceneItemVisibility(sceneName, item) {
@@ -4750,6 +4824,14 @@ function renderSourcesList(sceneName, items) {
     const category = getSourceTypeCategory(item);
     const categoryLabel = category.toUpperCase();
     const isLocked = !!item.sceneItemLocked;
+    const cachedFilterCount = sourceFilterCountCache.get(item.sourceName);
+    const hasFilters = typeof cachedFilterCount === 'number' && cachedFilterCount > 0;
+    const filterTitle =
+      typeof cachedFilterCount === 'number'
+        ? hasFilters
+          ? `Filters (${cachedFilterCount})`
+          : 'Filters (None)'
+        : 'Filters';
 
     row.innerHTML = `
       <div class="source-left-col">
@@ -4766,6 +4848,15 @@ function renderSourcesList(sceneName, items) {
         </div>
       </div>
       <div class="source-right-actions">
+        ${
+          state.enableSourceFilters
+            ? `<button type="button" class="btn-blade-filters ${hasFilters ? 'has-filters' : 'no-filters'}" title="${filterTitle}" aria-label="${filterTitle}">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                  <circle cx="12" cy="8" r="4"/><circle cx="8" cy="15" r="4"/><circle cx="16" cy="15" r="4"/>
+                </svg>
+              </button>`
+            : ''
+        }
         ${
           state.enableSourceLock
             ? `<button type="button" class="btn-blade-lock ${isLocked ? 'locked' : ''}" title="${isLocked ? 'Unlock Source' : 'Lock Source'}" aria-label="${isLocked ? 'Unlock Source' : 'Lock Source'}">
@@ -4807,7 +4898,21 @@ function renderSourcesList(sceneName, items) {
       { passive: true }
     );
 
-    // Lock button toggle (Advanced Options only)
+    // Inline Filters button (Source Filters toggle)
+    const btnFilters = row.querySelector('.btn-blade-filters');
+    if (btnFilters) {
+      btnFilters.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openFiltersModal({ type: 'source', name: item.sourceName, sceneName });
+      });
+      btnFilters.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+      if (!sourceFilterCountCache.has(item.sourceName)) {
+        refreshSourceFilterBadge(item.sourceName);
+      }
+    }
+
+    // Lock button toggle (Lock / Unlock Source toggle)
     const btnLock = row.querySelector('.btn-blade-lock');
     if (btnLock) {
       btnLock.addEventListener('click', (e) => {
@@ -7559,6 +7664,9 @@ function openSettingsModal() {
   }
   if (el.toggleSourceLock) {
     el.toggleSourceLock.checked = state.enableSourceLock;
+  }
+  if (el.toggleSourceFilters) {
+    el.toggleSourceFilters.checked = state.enableSourceFilters;
   }
   if (el.toggleMediaPlayback) {
     el.toggleMediaPlayback.checked = state.enableMediaPlayback;

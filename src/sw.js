@@ -3,7 +3,7 @@
 // Subfolder-safe for IIS subsite deployment & root Node hosting
 // ===========================================================================
 
-const CACHE_NAME = 'obs-blade-v16';
+const CACHE_NAME = 'obs-blade-v17';
 
 const STATIC_ASSETS = [
   './',
