@@ -3016,13 +3016,6 @@ function openSourceContextMenu(x, y, sceneName, item) {
   const isPlayable = isPlayableMediaSource(item);
   const menuItems = [];
 
-  // Preview Source / Preview Page: Available for ALL users
-  menuItems.push({
-    label: 'Preview Source',
-    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
-    onClick: () => openSourceFullPreview(item, sceneName),
-  });
-
   // Quick Text / Lower-Third Editor: Available for ALL users on text sources
   if (isText) {
     menuItems.push({
@@ -3055,13 +3048,6 @@ function openSourceContextMenu(x, y, sceneName, item) {
     label: 'Open Filters',
     icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><circle cx="8" cy="15" r="4"/><circle cx="16" cy="15" r="4"/></svg>`,
     onClick: () => openFiltersModal({ type: 'source', name: item.sourceName, sceneName }),
-  });
-
-  // Toggle Visibility: available for all users (uses spinner-over-eye + OBS event flow)
-  menuItems.push({
-    label: item.sceneItemEnabled ? 'Hide Source' : 'Show Source',
-    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
-    onClick: () => requestToggleSceneItemVisibility(sceneName, item),
   });
 
   // Media Playback Controls: Controlled by Media Playback Controls toggle

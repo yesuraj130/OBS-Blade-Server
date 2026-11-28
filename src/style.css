@@ -852,6 +852,7 @@ body {
   max-width: 520px;
   max-height: min(88vh, 720px);
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   padding: 20px;
   display: flex;
   flex-direction: column;
@@ -898,6 +899,7 @@ body {
   padding-bottom: 6px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   min-height: 40px;
+  flex-shrink: 0;
 }
 
 .dialog-back-btn {
@@ -1017,6 +1019,7 @@ body {
   letter-spacing: 0.8px;
   color: #64748b;
   margin-top: 4px;
+  flex-shrink: 0;
 }
 
 .settings-card {
@@ -1026,6 +1029,7 @@ body {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
 
 .settings-row {
