@@ -2011,7 +2011,6 @@ function setupEventListeners() {
   });
 
   window.addEventListener('resize', closeContextMenu);
-  window.addEventListener('scroll', closeContextMenu, true);
 
   // Filters Modal Handlers
   if (el.btnBackFiltersModal) {
@@ -2988,11 +2987,13 @@ function showContextMenu({ x, y, title, items }) {
 
   el.contextMenuPopover.style.left = `${posX}px`;
   el.contextMenuPopover.style.top = `${posY}px`;
+  window.addEventListener('scroll', closeContextMenu, { passive: true, capture: true });
 }
 
 function closeContextMenu() {
-  if (el.contextMenuPopover) {
+  if (el.contextMenuPopover && el.contextMenuPopover.classList.contains('open')) {
     el.contextMenuPopover.classList.remove('open');
+    window.removeEventListener('scroll', closeContextMenu, true);
   }
 }
 
@@ -3673,11 +3674,23 @@ function readPersistedSourceThumbs() {
   }
 }
 
-function flushPersistedSourceThumbsNow() {
+let persistedThumbsIdleHandle = null;
+
+function cancelScheduledPersistedThumbsFlush() {
   if (persistedThumbsFlushTimer) {
     clearTimeout(persistedThumbsFlushTimer);
     persistedThumbsFlushTimer = null;
   }
+  if (persistedThumbsIdleHandle !== null) {
+    if (typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(persistedThumbsIdleHandle);
+    }
+    persistedThumbsIdleHandle = null;
+  }
+}
+
+function flushPersistedSourceThumbsNow() {
+  cancelScheduledPersistedThumbsFlush();
   if (!persistedThumbsMemoryCache) return;
   try {
     const entries = Object.entries(persistedThumbsMemoryCache).sort(
@@ -3690,11 +3703,21 @@ function flushPersistedSourceThumbsNow() {
 }
 
 function schedulePersistedSourceThumbsFlush() {
-  if (persistedThumbsFlushTimer) return;
+  if (persistedThumbsFlushTimer || persistedThumbsIdleHandle !== null) return;
   persistedThumbsFlushTimer = setTimeout(() => {
     persistedThumbsFlushTimer = null;
-    flushPersistedSourceThumbsNow();
-  }, 350);
+    if (typeof window.requestIdleCallback === 'function') {
+      persistedThumbsIdleHandle = window.requestIdleCallback(
+        () => {
+          persistedThumbsIdleHandle = null;
+          flushPersistedSourceThumbsNow();
+        },
+        { timeout: 2500 }
+      );
+    } else {
+      flushPersistedSourceThumbsNow();
+    }
+  }, 1200);
 }
 
 window.addEventListener('pagehide', flushPersistedSourceThumbsNow);
@@ -3704,10 +3727,7 @@ function clearThumbnailCacheOnly(shouldRefreshScene = true) {
   sessionFallbackRefreshed.clear();
   pendingFallbackThumbFetches.clear();
   sourceBaseSizeCache.clear();
-  if (persistedThumbsFlushTimer) {
-    clearTimeout(persistedThumbsFlushTimer);
-    persistedThumbsFlushTimer = null;
-  }
+  cancelScheduledPersistedThumbsFlush();
   persistedThumbsMemoryCache = null;
   try {
     localStorage.removeItem(SOURCE_THUMBS_STORAGE_KEY);
@@ -4943,7 +4963,7 @@ function renderSourcesList(sceneName, items) {
           <div class="source-type-icon-fallback type-${category}">
             ${getTypeIconSvg(category)}
           </div>
-          <img class="source-thumb-img" alt="" style="display: none;" />
+          <img class="source-thumb-img" alt="" decoding="async" style="display: none;" />
         </button>
         <div class="source-name-col">
           <span class="source-name-blade">${escapeHtml(item.sourceName)}</span>
