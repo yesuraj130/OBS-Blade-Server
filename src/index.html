@@ -1132,39 +1132,37 @@
         <div id="ptz-status-banner" class="properties-status-banner" style="display: none;"></div>
 
         <!-- 1. Top Section: Clean Live Video Preview with Gesture Touch Surface -->
-        <div id="ptz-preview-wrapper" class="ptz-preview-wrapper">
-          <div id="ptz-gesture-viewport" class="ptz-gesture-viewport" title="Drag to Pan • Pinch or Wheel to Zoom">
-            <div id="ptz-crop-mask" class="ptz-crop-mask">
-              <img id="ptz-live-img" class="ptz-live-img" alt="PTZ Live Preview" style="display: none;" />
-            </div>
-            
-            <div id="ptz-loading-spinner" class="full-preview-loading" style="display: none;">
-              <div class="spinner-blade"></div>
-              <span>Connecting live frame...</span>
-            </div>
+        <div id="ptz-gesture-viewport" class="ptz-gesture-viewport" title="Drag to Pan • Pinch or Wheel to Zoom">
+          <div id="ptz-crop-mask" class="ptz-crop-mask">
+            <img id="ptz-live-img" class="ptz-live-img" alt="PTZ Live Preview" style="display: none;" />
+          </div>
+          
+          <div id="ptz-loading-spinner" class="full-preview-loading" style="display: none;">
+            <div class="spinner-blade"></div>
+            <span>Connecting live frame...</span>
+          </div>
 
-            <!-- Always visible fallback / placeholder if live screenshot pending -->
-            <div id="ptz-preview-fallback" class="ptz-fallback-container">
-              <div class="ptz-fallback-icon-wrap">
-                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="1.8">
-                  <path d="M23 7l-7 5 7 5V7z" />
-                  <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-                </svg>
-              </div>
-              <span id="ptz-fallback-title" class="ptz-fallback-title">Live Video Preview</span>
-              <span class="ptz-fallback-subtitle">Touch &amp; Drag to Pan • Pinch to Zoom</span>
+          <!-- Always visible fallback / placeholder if live screenshot pending -->
+          <div id="ptz-preview-fallback" class="ptz-fallback-container">
+            <div class="ptz-fallback-icon-wrap">
+              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="1.8">
+                <path d="M23 7l-7 5 7 5V7z" />
+                <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+              </svg>
             </div>
+            <span id="ptz-fallback-title" class="ptz-fallback-title">Live Video Preview</span>
+            <span class="ptz-fallback-subtitle">Touch &amp; Drag to Pan • Pinch to Zoom</span>
+          </div>
 
-            <!-- Viewport Overlay Crosshair & Framing Guide -->
-            <div class="ptz-framing-guide">
-              <div class="ptz-crosshair-h"></div>
-              <div class="ptz-crosshair-v"></div>
-            </div>
+          <!-- Viewport Overlay Crosshair & Framing Guide -->
+          <div class="ptz-framing-guide">
+            <div class="ptz-crosshair-h"></div>
+            <div class="ptz-crosshair-v"></div>
+          </div>
 
-            <!-- Gesture Hint Overlay Badge -->
-            <div class="ptz-gesture-hint">
-              <span>Touch: Drag to Pan • Pinch to Zoom</span>
-            </div>
+          <!-- Gesture Hint Overlay Badge -->
+          <div class="ptz-gesture-hint">
+            <span>Touch: Drag to Pan • Pinch to Zoom</span>
           </div>
         </div>
 

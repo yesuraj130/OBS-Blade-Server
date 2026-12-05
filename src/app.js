@@ -319,7 +319,6 @@ const el = {
   ptzZoomIndicator: document.getElementById('ptz-zoom-indicator'),
   btnPtzRefreshFrame: document.getElementById('btn-ptz-refresh-frame'),
   ptzStatusBanner: document.getElementById('ptz-status-banner'),
-  ptzPreviewWrapper: document.getElementById('ptz-preview-wrapper'),
   ptzGestureViewport: document.getElementById('ptz-gesture-viewport'),
   ptzCropMask: document.getElementById('ptz-crop-mask'),
   ptzLiveImg: document.getElementById('ptz-live-img'),
@@ -6370,18 +6369,19 @@ async function fetchPtzPreviewFrame(sourceName) {
 }
 
 function updatePtzViewportSize() {
-  if (!activePtzSession || !el.ptzPreviewWrapper || !el.ptzGestureViewport) return;
+  if (!activePtzSession || !el.ptzGestureViewport) return;
+  const container = el.ptzGestureViewport.parentElement;
+  if (!container) return;
   const { boundsType, boundsWidth, boundsHeight, sourceWidth, sourceHeight } = activePtzSession;
   const hasBounds = boundsType !== 'OBS_BOUNDS_NONE' && boundsWidth > 0 && boundsHeight > 0;
   const targetAr = hasBounds
     ? boundsWidth / boundsHeight
     : Math.max(0.1, (sourceWidth || 1920) / (sourceHeight || 1080));
 
-  const wrapStyle = getComputedStyle(el.ptzPreviewWrapper);
-  const padX = (parseFloat(wrapStyle.paddingLeft) || 0) + (parseFloat(wrapStyle.paddingRight) || 0);
-  const padY = (parseFloat(wrapStyle.paddingTop) || 0) + (parseFloat(wrapStyle.paddingBottom) || 0);
-  const availW = Math.max(100, el.ptzPreviewWrapper.clientWidth - padX);
-  const availH = Math.max(100, el.ptzPreviewWrapper.clientHeight - padY);
+  const containerStyle = getComputedStyle(container);
+  const padX = (parseFloat(containerStyle.paddingLeft) || 0) + (parseFloat(containerStyle.paddingRight) || 0);
+  const availW = Math.max(100, container.clientWidth - padX);
+  const availH = Math.max(220, Math.min(340, Math.round(window.innerHeight * 0.38)));
   const availAr = availW / availH;
 
   let vpW, vpH;
