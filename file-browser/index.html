@@ -1273,6 +1273,177 @@ svg { display: block; flex-shrink: 0; }
 
 <script>
 (function () {
+  // Shared Dialog Back-Gesture Stack Manager (reuses window.DialogBackManager if already loaded)
+  if (!window.DialogBackManager) {
+    (function () {
+      var sessionId = 'vv_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+      var tokenSeq = 0;
+      var entries = [];
+      var queuedBackSteps = 0;
+      var flushScheduled = false;
+      var pendingProgrammaticPops = 0;
+      var lastHandledPopstateEvent = null;
+      var settledCallbacks = [];
+      var settleFallbackTimer = null;
+
+      function flushSettledCallbacks() {
+        if (settleFallbackTimer) {
+          clearTimeout(settleFallbackTimer);
+          settleFallbackTimer = null;
+        }
+        while (settledCallbacks.length > 0) {
+          var cb = settledCallbacks.shift();
+          try { cb(); } catch (_) {}
+        }
+      }
+
+      function scheduleSettleFallback() {
+        if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+        settleFallbackTimer = setTimeout(function () {
+          settleFallbackTimer = null;
+          pendingProgrammaticPops = 0;
+          flushSettledCallbacks();
+        }, 250);
+      }
+
+      function buildHistoryState(entry) {
+        var current = (window.history.state && typeof window.history.state === 'object')
+          ? window.history.state
+          : {};
+        var next = {};
+        for (var k in current) {
+          if (Object.prototype.hasOwnProperty.call(current, k)) next[k] = current[k];
+        }
+        next.__vvDialogBack = {
+          sessionId: sessionId,
+          token: entry.token,
+          id: entry.id
+        };
+        return next;
+      }
+
+      function scheduleBackFlush() {
+        if (flushScheduled) return;
+        flushScheduled = true;
+        var run = function () {
+          flushScheduled = false;
+          var steps = queuedBackSteps;
+          queuedBackSteps = 0;
+          if (steps > 0) {
+            pendingProgrammaticPops += 1;
+            scheduleSettleFallback();
+            try {
+              window.history.go(-steps);
+            } catch (_) {
+              pendingProgrammaticPops = Math.max(0, pendingProgrammaticPops - 1);
+              if (pendingProgrammaticPops === 0) flushSettledCallbacks();
+            }
+          } else if (pendingProgrammaticPops === 0) {
+            flushSettledCallbacks();
+          }
+        };
+        if (typeof queueMicrotask === 'function') {
+          queueMicrotask(run);
+        } else {
+          Promise.resolve().then(run);
+        }
+      }
+
+      function push(id, onBack) {
+        if (!id) return;
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].id === id) {
+            entries[i].onBack = onBack;
+            return;
+          }
+        }
+        var entry = { id: id, onBack: onBack, token: ++tokenSeq };
+        entries.push(entry);
+        try {
+          if (queuedBackSteps > 0) {
+            queuedBackSteps -= 1;
+            window.history.replaceState(buildHistoryState(entry), '');
+          } else {
+            window.history.pushState(buildHistoryState(entry), '');
+          }
+        } catch (_) {}
+      }
+
+      function pop(id) {
+        if (!id) return;
+        var idx = -1;
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].id === id) { idx = i; break; }
+        }
+        if (idx === -1) return;
+        entries.splice(idx, 1);
+        queuedBackSteps += 1;
+        scheduleBackFlush();
+      }
+
+      function has(id) {
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].id === id) return true;
+        }
+        return false;
+      }
+
+      function isHandledEvent(ev) {
+        return Boolean(ev && ev === lastHandledPopstateEvent);
+      }
+
+      function whenSettled(cb) {
+        if (typeof cb !== 'function') return;
+        if (queuedBackSteps === 0 && pendingProgrammaticPops === 0) {
+          cb();
+          return;
+        }
+        settledCallbacks.push(cb);
+      }
+
+      window.addEventListener('popstate', function (ev) {
+        if (pendingProgrammaticPops > 0) {
+          lastHandledPopstateEvent = ev;
+          pendingProgrammaticPops -= 1;
+          if (pendingProgrammaticPops === 0 && queuedBackSteps === 0) {
+            flushSettledCallbacks();
+          }
+          return;
+        }
+        if (entries.length === 0) return;
+        var top = entries.pop();
+        if (!top) return;
+        lastHandledPopstateEvent = ev;
+        var keepOpen = function () {
+          push(top.id, top.onBack);
+        };
+        if (typeof top.onBack === 'function') {
+          top.onBack(keepOpen);
+        }
+      });
+
+      window.DialogBackManager = {
+        push: push,
+        pop: pop,
+        has: has,
+        isHandledEvent: isHandledEvent,
+        whenSettled: whenSettled
+      };
+    })();
+  }
+
+  function pushDialogBack(id, onBack) {
+    if (window.DialogBackManager && typeof window.DialogBackManager.push === 'function') {
+      window.DialogBackManager.push(id, onBack);
+    }
+  }
+
+  function popDialogBack(id) {
+    if (window.DialogBackManager && typeof window.DialogBackManager.pop === 'function') {
+      window.DialogBackManager.pop(id);
+    }
+  }
+
   var PW_KEY = 'obs_file_browser_pw';
   var VIEW_KEY = 'obs_fb_view_mode';
   var SORT_KEY = 'obs_fb_sort_mode';
@@ -1893,6 +2064,7 @@ svg { display: block; flex-shrink: 0; }
     menuBackdrop.classList.add('hidden');
     topMenu.classList.add('hidden');
     selMenu.classList.add('hidden');
+    popDialogBack('fb-menu');
   }
 
   function setFabOpen(open) {
@@ -1900,11 +2072,21 @@ svg { display: block; flex-shrink: 0; }
     fabBackdrop.classList.toggle('hidden', !open);
     fabDial.classList.toggle('hidden', !open);
     mainFab.classList.toggle('open', open);
+    if (open) {
+      pushDialogBack('fb-fab', function () { setFabOpen(false); });
+    } else {
+      popDialogBack('fb-fab');
+    }
   }
 
   function setDrawerOpen(open) {
     drawerScrim.classList.toggle('hidden', !open);
     drawer.classList.toggle('hidden', !open);
+    if (open) {
+      pushDialogBack('fb-drawer', function () { setDrawerOpen(false); });
+    } else {
+      popDialogBack('fb-drawer');
+    }
   }
 
   function getDirFromUrl() {
@@ -1916,18 +2098,26 @@ svg { display: block; flex-shrink: 0; }
 
   function syncUrlDir(dirPath, mode) {
     if (!dirPath || mode === 'none') return;
-    try {
-      if (!window.history || !window.history.replaceState) return;
-      var url = new URL(window.location.href);
-      var currentParam = url.searchParams.get('dir') || '';
-      url.searchParams.set('dir', dirPath);
-      var nextUrl = url.pathname + url.search + url.hash;
-      if (mode === 'push' && currentParam !== dirPath && window.history.pushState) {
-        window.history.pushState({ fbDir: dirPath }, '', nextUrl);
-      } else {
-        window.history.replaceState({ fbDir: dirPath }, '', nextUrl);
-      }
-    } catch (_) {}
+    var applySync = function () {
+      if (dirPath !== state.currentDir) return;
+      try {
+        if (!window.history || !window.history.replaceState) return;
+        var url = new URL(window.location.href);
+        var currentParam = url.searchParams.get('dir') || '';
+        url.searchParams.set('dir', dirPath);
+        var nextUrl = url.pathname + url.search + url.hash;
+        if (mode === 'push' && currentParam !== dirPath && window.history.pushState) {
+          window.history.pushState({ fbDir: dirPath }, '', nextUrl);
+        } else {
+          window.history.replaceState({ fbDir: dirPath }, '', nextUrl);
+        }
+      } catch (_) {}
+    };
+    if (window.DialogBackManager && typeof window.DialogBackManager.whenSettled === 'function') {
+      window.DialogBackManager.whenSettled(applySync);
+    } else {
+      applySync();
+    }
   }
 
   function browse(dir, opts) {
@@ -2006,13 +2196,17 @@ svg { display: block; flex-shrink: 0; }
         setTimeout(function () { inp.focus(); inp.select(); }, 30);
       }
 
+      var settled = false;
       function cleanup(val) {
+        if (settled) return;
+        settled = true;
         modal.classList.add('hidden');
         inp.type = 'text';
         inp.value = '';
         okBtn.removeEventListener('click', onOk);
         cancelBtn.removeEventListener('click', onCancel);
         inp.removeEventListener('keydown', onKey);
+        popDialogBack('fb-dialog');
         resolve(val);
       }
       function onOk() { cleanup(opts.prompt ? inp.value : true); }
@@ -2024,7 +2218,14 @@ svg { display: block; flex-shrink: 0; }
       okBtn.addEventListener('click', onOk);
       cancelBtn.addEventListener('click', onCancel);
       inp.addEventListener('keydown', onKey);
+      pushDialogBack('fb-dialog', onCancel);
     });
+  }
+
+  function closeEditorModal() {
+    var m = $('editor-modal');
+    if (m) m.classList.add('hidden');
+    popDialogBack('fb-editor');
   }
 
   function openEditor(item) {
@@ -2036,10 +2237,19 @@ svg { display: block; flex-shrink: 0; }
         $('editor-title').textContent = item.name;
         $('editor-area').value = res.data.content || '';
         $('editor-modal').classList.remove('hidden');
+        pushDialogBack('fb-editor', closeEditorModal);
       })
       .catch(function (err) {
         showToast(err.message || 'Cannot edit file');
       });
+  }
+
+  function closePreviewModal() {
+    var m = $('preview-modal');
+    if (m) m.classList.add('hidden');
+    var body = $('preview-body');
+    if (body) body.innerHTML = '';
+    popDialogBack('fb-preview');
   }
 
   function openPreview(item) {
@@ -2066,6 +2276,13 @@ svg { display: block; flex-shrink: 0; }
     }
     body.appendChild(el);
     $('preview-modal').classList.remove('hidden');
+    pushDialogBack('fb-preview', closePreviewModal);
+  }
+
+  function closePropsModal() {
+    var m = $('props-modal');
+    if (m) m.classList.add('hidden');
+    popDialogBack('fb-props');
   }
 
   function openProps(item) {
@@ -2090,6 +2307,7 @@ svg { display: block; flex-shrink: 0; }
       grid.appendChild(v);
     });
     $('props-modal').classList.remove('hidden');
+    pushDialogBack('fb-props', closePropsModal);
   }
 
   function copyToClipboard(text) {
@@ -2428,6 +2646,7 @@ svg { display: block; flex-shrink: 0; }
     if (open) {
       menuBackdrop.classList.remove('hidden');
       topMenu.classList.remove('hidden');
+      pushDialogBack('fb-menu', closeMenus);
     }
   });
   $('ba-more').addEventListener('click', function (e) {
@@ -2437,6 +2656,7 @@ svg { display: block; flex-shrink: 0; }
     if (open) {
       menuBackdrop.classList.remove('hidden');
       selMenu.classList.remove('hidden');
+      pushDialogBack('fb-menu', closeMenus);
     }
   });
   menuBackdrop.addEventListener('click', closeMenus);
@@ -2576,8 +2796,8 @@ svg { display: block; flex-shrink: 0; }
   $('nav-logout').addEventListener('click', doLogout);
 
   // Modals close / save
-  $('editor-close').addEventListener('click', function () { $('editor-modal').classList.add('hidden'); });
-  $('editor-cancel').addEventListener('click', function () { $('editor-modal').classList.add('hidden'); });
+  $('editor-close').addEventListener('click', closeEditorModal);
+  $('editor-cancel').addEventListener('click', closeEditorModal);
   $('editor-save').addEventListener('click', function () {
     if (!state.editingPath) return;
     apiFetch('/api/fs/content', {
@@ -2586,17 +2806,14 @@ svg { display: block; flex-shrink: 0; }
       body: JSON.stringify({ path: state.editingPath, content: $('editor-area').value }),
     }).then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error); return d; }); })
       .then(function () {
-        $('editor-modal').classList.add('hidden');
+        closeEditorModal();
         showToast('Saved');
         browse();
       })
       .catch(function (e) { showToast(e.message || 'Save failed'); });
   });
 
-  $('preview-close').addEventListener('click', function () {
-    $('preview-modal').classList.add('hidden');
-    $('preview-body').innerHTML = '';
-  });
+  $('preview-close').addEventListener('click', closePreviewModal);
   $('preview-copy-path').addEventListener('click', function () {
     if (state.previewItem) copyToClipboard(state.previewItem.path);
   });
@@ -2604,8 +2821,8 @@ svg { display: block; flex-shrink: 0; }
     if (state.previewItem) window.open(downloadUrl(state.previewItem.path), '_blank');
   });
 
-  $('props-close').addEventListener('click', function () { $('props-modal').classList.add('hidden'); });
-  $('props-ok').addEventListener('click', function () { $('props-modal').classList.add('hidden'); });
+  $('props-close').addEventListener('click', closePropsModal);
+  $('props-ok').addEventListener('click', closePropsModal);
   $('props-copy').addEventListener('click', function () {
     if (state.propsItem) copyToClipboard(state.propsItem.path);
   });
@@ -2644,6 +2861,9 @@ svg { display: block; flex-shrink: 0; }
 
   // Browser Back / Forward folder navigation
   window.addEventListener('popstate', function (e) {
+    if (window.DialogBackManager && typeof window.DialogBackManager.isHandledEvent === 'function' && window.DialogBackManager.isHandledEvent(e)) {
+      return;
+    }
     if (!loginOverlay.classList.contains('hidden')) return;
     var target = (e.state && e.state.fbDir) || getDirFromUrl() || state.defaultDir || '__DRIVES__';
     if (target && target !== state.currentDir) {

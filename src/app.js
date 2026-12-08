@@ -5,6 +5,18 @@
 
 import { buildPropertiesView } from './obs-properties-builder.js';
 
+function pushDialogBack(id, onBack) {
+  if (window.DialogBackManager && typeof window.DialogBackManager.push === 'function') {
+    window.DialogBackManager.push(id, onBack);
+  }
+}
+
+function popDialogBack(id) {
+  if (window.DialogBackManager && typeof window.DialogBackManager.pop === 'function') {
+    window.DialogBackManager.pop(id);
+  }
+}
+
 // State
 const state = {
   obs: new window.OBSWebSocket(),
@@ -1951,35 +1963,27 @@ function setupEventListeners() {
 
   // Backdrop click to dismiss centered dialogs
   [
-    el.modalEditScenes,
-    el.modalEditTabs,
-    el.modalSettings,
-    el.modalConnection,
-    el.modalMediaFile,
-    el.modalFilters,
-    el.modalRenameItem,
-    el.modalCreateScene,
-    el.modalConfirmDelete,
-    el.modalCreateSource,
-    el.modalHostFileBrowser,
-    el.modalEditMedia,
-    el.modalFullPreview,
-    el.modalConfirmLiveAction,
-    el.modalQuickText,
-    el.modalMediaPlayback,
-  ].forEach((overlay) => {
+    [el.modalEditScenes, closeEditScenesModal],
+    [el.modalEditTabs, closeEditTabsModal],
+    [el.modalSettings, closeSettingsModal],
+    [el.modalConnection, closeConnectionModal],
+    [el.modalMediaFile, closeMediaModal],
+    [el.modalFilters, closeFiltersModal],
+    [el.modalRenameItem, closeRenameModal],
+    [el.modalCreateScene, closeCreateSceneModal],
+    [el.modalConfirmDelete, closeDeleteModal],
+    [el.modalCreateSource, closeCreateSourceModal],
+    [el.modalHostFileBrowser, closeHostFileBrowser],
+    [el.modalEditMedia, closeEditMediaModal],
+    [el.modalFullPreview, closeFullPreviewModal],
+    [el.modalConfirmLiveAction, closeLiveActionConfirmModal],
+    [el.modalQuickText, closeQuickTextModal],
+    [el.modalMediaPlayback, closeMediaPlaybackModal],
+  ].forEach(([overlay, closeFn]) => {
     if (!overlay) return;
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay) {
-        if (overlay === el.modalMediaPlayback) {
-          closeMediaPlaybackModal();
-        } else if (overlay === el.modalQuickText) {
-          closeQuickTextModal();
-        } else if (overlay === el.modalConfirmLiveAction) {
-          closeLiveActionConfirmModal();
-        } else {
-          overlay.classList.remove('open');
-        }
+        closeFn();
       }
     });
   });
@@ -2987,6 +2991,7 @@ function showContextMenu({ x, y, title, items }) {
   el.contextMenuPopover.style.left = `${posX}px`;
   el.contextMenuPopover.style.top = `${posY}px`;
   window.addEventListener('scroll', closeContextMenu, { passive: true, capture: true });
+  pushDialogBack('context-menu', closeContextMenu);
 }
 
 function closeContextMenu() {
@@ -2994,6 +2999,7 @@ function closeContextMenu() {
     el.contextMenuPopover.classList.remove('open');
     window.removeEventListener('scroll', closeContextMenu, true);
   }
+  popDialogBack('context-menu');
 }
 
 function openSceneContextMenu(x, y, sceneName) {
@@ -3241,12 +3247,14 @@ function openFiltersModal(target) {
   const defaultLabel = FILTER_KIND_LABELS[el.selectFilterKind.value] || 'Chroma Key';
   el.inputFilterName.value = defaultLabel;
   el.modalFilters.classList.add('open');
+  pushDialogBack('modal-filters', closeFiltersModal);
   loadFiltersForTarget(target);
 }
 
 function closeFiltersModal() {
   el.modalFilters.classList.remove('open');
   activeFiltersTarget = null;
+  popDialogBack('modal-filters');
 }
 
 async function loadFiltersForTarget(target) {
@@ -3396,6 +3404,7 @@ function openRenameModal(target) {
   el.renameItemLabel.textContent = `New name for "${target.name}":`;
   el.inputRenameItem.value = target.name;
   el.modalRenameItem.classList.add('open');
+  pushDialogBack('modal-rename-item', closeRenameModal);
   setTimeout(() => {
     el.inputRenameItem.focus();
     el.inputRenameItem.select();
@@ -3405,11 +3414,13 @@ function openRenameModal(target) {
 function closeRenameModal() {
   el.modalRenameItem.classList.remove('open');
   activeRenameTarget = null;
+  popDialogBack('modal-rename-item');
 }
 
 function openCreateSceneModal() {
   el.inputCreateSceneName.value = '';
   el.modalCreateScene.classList.add('open');
+  pushDialogBack('modal-create-scene', closeCreateSceneModal);
   setTimeout(() => {
     el.inputCreateSceneName.focus();
   }, 100);
@@ -3417,11 +3428,13 @@ function openCreateSceneModal() {
 
 function closeCreateSceneModal() {
   el.modalCreateScene.classList.remove('open');
+  popDialogBack('modal-create-scene');
 }
 
 function openCreateSourceModal() {
   el.inputCreateSourceName.value = '';
   el.modalCreateSource.classList.add('open');
+  pushDialogBack('modal-create-source', closeCreateSourceModal);
   setTimeout(() => {
     el.inputCreateSourceName.focus();
   }, 100);
@@ -3429,6 +3442,7 @@ function openCreateSourceModal() {
 
 function closeCreateSourceModal() {
   el.modalCreateSource.classList.remove('open');
+  popDialogBack('modal-create-source');
 }
 
 function applyAdvancedOptionsVisibility() {
@@ -3457,11 +3471,13 @@ function openDeleteModal(target) {
     el.confirmDeleteDesc.textContent = `Are you sure you want to remove "${target.name}" from scene "${target.sceneName}"?`;
   }
   el.modalConfirmDelete.classList.add('open');
+  pushDialogBack('modal-confirm-delete', closeDeleteModal);
 }
 
 function closeDeleteModal() {
   el.modalConfirmDelete.classList.remove('open');
   activeDeleteTarget = null;
+  popDialogBack('modal-confirm-delete');
 }
 
 function syncStudioModeCheckbox() {
@@ -5121,10 +5137,12 @@ function openEditScenesModal() {
   });
 
   el.modalEditScenes.classList.add('open');
+  pushDialogBack('modal-edit-scenes', closeEditScenesModal);
 }
 
 function closeEditScenesModal() {
   el.modalEditScenes.classList.remove('open');
+  popDialogBack('modal-edit-scenes');
 }
 
 // Edit Scene Tab Visibility Modal (Lower Grid)
@@ -5161,10 +5179,12 @@ function openEditTabsModal() {
   });
 
   el.modalEditTabs.classList.add('open');
+  pushDialogBack('modal-edit-tabs', closeEditTabsModal);
 }
 
 function closeEditTabsModal() {
   el.modalEditTabs.classList.remove('open');
+  popDialogBack('modal-edit-tabs');
 }
 
 // Preview Snapshot & Auto Refresh Loops (5 FPS, min 200ms per frame)
@@ -5344,7 +5364,10 @@ async function openSourceFullPreview(item, sceneName) {
     }
     if (el.fullPreviewStatusText) el.fullPreviewStatusText.textContent = 'AUDIO DEVICE';
     if (el.fullPreviewTimestamp) el.fullPreviewTimestamp.textContent = new Date().toLocaleTimeString();
-    if (el.modalFullPreview) el.modalFullPreview.classList.add('open');
+    if (el.modalFullPreview) {
+      el.modalFullPreview.classList.add('open');
+      pushDialogBack('modal-full-preview', closeFullPreviewModal);
+    }
     return;
   }
 
@@ -5363,7 +5386,10 @@ async function openSourceFullPreview(item, sceneName) {
   }
 
   if (el.fullPreviewLoading) el.fullPreviewLoading.style.display = 'flex';
-  if (el.modalFullPreview) el.modalFullPreview.classList.add('open');
+  if (el.modalFullPreview) {
+    el.modalFullPreview.classList.add('open');
+    pushDialogBack('modal-full-preview', closeFullPreviewModal);
+  }
 
   await fetchFullPreviewFrame(item.sourceName, {
     isSilentAuto: false,
@@ -5545,6 +5571,7 @@ function closeFullPreviewModal() {
     const parentLabel = el.chkFullPreviewAutoRefresh.closest('.preview-auto-refresh-label');
     if (parentLabel) parentLabel.classList.remove('active');
   }
+  popDialogBack('modal-full-preview');
 }
 
 // --- Edit Transform State & Functions (OBS 32+ Layout) ---
@@ -5667,6 +5694,7 @@ async function openEditTransformModal(sceneName, item) {
 
   updatePasteTransformButtonState();
   el.modalEditTransform.classList.add('open');
+  pushDialogBack('modal-edit-transform', closeEditTransformModal);
 
   try {
     try {
@@ -5719,6 +5747,7 @@ function closeEditTransformModal() {
     el.modalEditTransform.classList.remove('open');
   }
   state.activeEditTransform = null;
+  popDialogBack('modal-edit-transform');
 }
 
 function syncTransformInputsFromDraft() {
@@ -6174,6 +6203,7 @@ async function openPtzModal(sceneName, item) {
 
   if (el.modalPtz) {
     el.modalPtz.classList.add('open');
+    pushDialogBack('modal-ptz', closePtzModal);
   }
 
   updatePtzViewportSize();
@@ -6190,6 +6220,7 @@ async function closePtzModal() {
   if (el.modalPtz) {
     el.modalPtz.classList.remove('open');
   }
+  popDialogBack('modal-ptz');
   activePtzPointers.clear();
   if (ptzDispatchTimeout) {
     clearTimeout(ptzDispatchTimeout);
@@ -6940,6 +6971,7 @@ function openSavePtzPresetModal() {
   }
   if (el.modalSavePtzPreset) {
     el.modalSavePtzPreset.classList.add('open');
+    pushDialogBack('modal-save-ptz-preset', closeSavePtzPresetModal);
     setTimeout(() => {
       el.inputPtzPresetName.focus();
       el.inputPtzPresetName.select();
@@ -6951,6 +6983,7 @@ function closeSavePtzPresetModal() {
   if (el.modalSavePtzPreset) {
     el.modalSavePtzPreset.classList.remove('open');
   }
+  popDialogBack('modal-save-ptz-preset');
 }
 
 function setupPtzGestureHandlers() {
@@ -7245,6 +7278,7 @@ async function openEditMediaModal(sourceName, sceneName, item) {
   }
 
   el.modalEditMedia.classList.add('open');
+  pushDialogBack('modal-edit-media', closeEditMediaModal);
 
   try {
     const res = await state.obs.call('GetInputSettings', { inputName: sourceName });
@@ -7280,6 +7314,7 @@ function closeEditMediaModal() {
   activeEditMediaScene = null;
   activeEditMediaUploadDir = '';
   activeEditMediaUploadDirCustom = false;
+  popDialogBack('modal-edit-media');
 }
 
 async function applyEditMedia() {
@@ -7373,6 +7408,7 @@ async function openMediaModal(sourceName, sceneName, item) {
   `;
 
   el.modalMediaFile.classList.add('open');
+  pushDialogBack('modal-media-file', closeMediaModal);
 
   try {
     const res = await state.obs.call('GetInputSettings', { inputName: sourceName });
@@ -7442,6 +7478,7 @@ function closeMediaModal() {
   if (el.propLocalFileInput) {
     el.propLocalFileInput.value = '';
   }
+  popDialogBack('modal-media-file');
 }
 
 async function applyPropertiesChanges() {
@@ -7534,10 +7571,14 @@ function confirmLargeFileUpload(file, maxMb) {
     `;
     el.modalLargeUploadConfirm.classList.add('open');
 
+    let settled = false;
     const cleanup = (accepted) => {
+      if (settled) return;
+      settled = true;
       el.modalLargeUploadConfirm.classList.remove('open');
       el.btnConfirmLargeUpload.removeEventListener('click', onConfirm);
       el.btnCancelLargeUpload.removeEventListener('click', onCancel);
+      popDialogBack('modal-large-upload-confirm');
       resolve(accepted);
     };
     const onConfirm = () => cleanup(true);
@@ -7545,6 +7586,7 @@ function confirmLargeFileUpload(file, maxMb) {
 
     el.btnConfirmLargeUpload.addEventListener('click', onConfirm);
     el.btnCancelLargeUpload.addEventListener('click', onCancel);
+    pushDialogBack('modal-large-upload-confirm', onCancel);
   });
 }
 
@@ -7630,12 +7672,14 @@ async function openHostFileBrowser({ propKey, currentPath, pathType, accept, onS
   }
 
   el.modalHostFileBrowser.classList.add('open');
+  pushDialogBack('modal-host-file-browser', closeHostFileBrowser);
   await loadHostDirectory(startDir || '__DRIVES__');
 }
 
 function closeHostFileBrowser() {
   el.modalHostFileBrowser.classList.remove('open');
   activeHostBrowserTarget = null;
+  popDialogBack('modal-host-file-browser');
 }
 
 async function loadHostDirectory(dir) {
@@ -7800,11 +7844,17 @@ function toggleDropdownMenu() {
   if (el.btnMenuToggleRecord) {
     el.btnMenuToggleRecord.hidden = !state.enableStreamRecord;
   }
-  el.dropdownMenuOverlay.classList.toggle('open');
+  const isOpen = el.dropdownMenuOverlay.classList.toggle('open');
+  if (isOpen) {
+    pushDialogBack('dropdown-menu', closeDropdownMenu);
+  } else {
+    popDialogBack('dropdown-menu');
+  }
 }
 
 function closeDropdownMenu() {
   el.dropdownMenuOverlay.classList.remove('open');
+  popDialogBack('dropdown-menu');
 }
 
 // Settings Modal
@@ -7843,20 +7893,24 @@ function openSettingsModal() {
     el.toggleAdvancedOptions.checked = state.advancedOptionsEnabled;
   }
   el.modalSettings.classList.add('open');
+  pushDialogBack('modal-settings', closeSettingsModal);
 }
 
 function closeSettingsModal() {
   el.modalSettings.classList.remove('open');
+  popDialogBack('modal-settings');
 }
 
 // Dedicated OBS Connection Modal
 function openConnectionModal() {
   loadSavedCredentials();
   el.modalConnection.classList.add('open');
+  pushDialogBack('modal-connection', closeConnectionModal);
 }
 
 function closeConnectionModal() {
   el.modalConnection.classList.remove('open');
+  popDialogBack('modal-connection');
 }
 
 // --- Live Stream / Recording Confirmation Modal ---
@@ -7884,11 +7938,13 @@ function openLiveActionConfirmModal(actionType) {
     el.btnExecuteLiveAction.className = isStopping ? 'btn-red-danger' : 'btn-blue-primary';
   }
   el.modalConfirmLiveAction.classList.add('open');
+  pushDialogBack('modal-confirm-live-action', closeLiveActionConfirmModal);
 }
 
 function closeLiveActionConfirmModal() {
   if (el.modalConfirmLiveAction) el.modalConfirmLiveAction.classList.remove('open');
   pendingLiveActionType = null;
+  popDialogBack('modal-confirm-live-action');
 }
 
 async function executePendingLiveAction() {
@@ -7934,6 +7990,7 @@ async function openQuickTextModal(sourceName) {
     el.inputQuickText.placeholder = 'Loading text from OBS...';
   }
   el.modalQuickText.classList.add('open');
+  pushDialogBack('modal-quick-text', closeQuickTextModal);
 
   try {
     const res = await state.obs.call('GetInputSettings', { inputName: sourceName });
@@ -7956,6 +8013,7 @@ async function openQuickTextModal(sourceName) {
 function closeQuickTextModal() {
   if (el.modalQuickText) el.modalQuickText.classList.remove('open');
   activeQuickTextSource = null;
+  popDialogBack('modal-quick-text');
 }
 
 async function applyQuickTextChanges() {
@@ -8109,6 +8167,7 @@ function openMediaPlaybackModal(item) {
   showMediaPlaybackBanner('');
   updateMediaPlaybackUi({ mediaState: 'OBS_MEDIA_STATE_NONE', mediaDuration: 0, mediaCursor: 0 });
   el.modalMediaPlayback.classList.add('open');
+  pushDialogBack('modal-media-playback', closeMediaPlaybackModal);
 
   pollActiveMediaPlaybackStatus();
   mediaPlaybackPollTimer = setInterval(pollActiveMediaPlaybackStatus, 750);
@@ -8122,6 +8181,7 @@ function closeMediaPlaybackModal() {
   isDraggingMediaSeek = false;
   activeMediaPlaybackItem = null;
   if (el.modalMediaPlayback) el.modalMediaPlayback.classList.remove('open');
+  popDialogBack('modal-media-playback');
 }
 
 function escapeHtml(str) {

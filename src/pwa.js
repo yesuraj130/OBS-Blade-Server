@@ -236,6 +236,9 @@
     const dropdownOverlay = document.getElementById('dropdown-menu-overlay');
     if (dropdownOverlay && dropdownOverlay.classList.contains('open')) {
       dropdownOverlay.classList.remove('open');
+      if (window.DialogBackManager && typeof window.DialogBackManager.pop === 'function') {
+        window.DialogBackManager.pop('dropdown-menu');
+      }
     }
 
     deferredInstallPrompt.prompt();
