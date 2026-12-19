@@ -482,6 +482,27 @@ body {
   contain: layout style paint;
 }
 
+@media (orientation: landscape) {
+  #sources-list-container {
+    column-width: 320px;
+    column-gap: 0;
+    column-rule: 1px solid #11141b;
+    column-fill: balance;
+  }
+
+  #sources-list-container > :not(.source-item-row-blade) {
+    column-span: all;
+  }
+
+  .source-item-row-blade {
+    break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+    page-break-inside: avoid;
+    width: 100%;
+    contain: none;
+  }
+}
+
 .source-left-col {
   display: flex;
   align-items: center;
