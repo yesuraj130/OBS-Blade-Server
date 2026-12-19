@@ -37,6 +37,8 @@ const state = {
   hiddenSceneTabs: new Set(),
   wakeLockEnabled: false,
   clientStudioModeControls: true,
+  showScenePreview: true,
+  showCurrentSceneTab: true,
   showSourceTypeInList: false,
   enableSourceLock: false,
   enableSourceFilters: false,
@@ -91,6 +93,7 @@ const el = {
   btnTriggerTransition: document.getElementById('btn-trigger-transition'),
 
   // Preview Collapsible
+  scenePreviewSection: document.getElementById('scene-preview-section'),
   previewToggleBar: document.getElementById('preview-toggle-bar'),
   previewChevron: document.getElementById('preview-chevron'),
   previewAccordionBody: document.getElementById('preview-accordion-body'),
@@ -158,6 +161,8 @@ const el = {
   btnCloseSettings: document.getElementById('btn-close-settings'),
   toggleWakeLock: document.getElementById('toggle-wake-lock'),
   toggleClientStudio: document.getElementById('toggle-client-studio'),
+  toggleScenePreview: document.getElementById('toggle-scene-preview'),
+  toggleCurrentSceneTab: document.getElementById('toggle-current-scene-tab'),
   toggleShowSourceType: document.getElementById('toggle-show-source-type'),
 
   // Edit Source / Source Settings Modal (Native Dynamic OBS Properties)
@@ -577,6 +582,7 @@ export function init() {
   loadHiddenScenePreferences();
   loadHiddenTabPreferences();
   applyClientStudioModeControls();
+  applyScenePreviewVisibility();
   applyAdvancedOptionsVisibility();
   setupEventListeners();
   setupObsEvents();
@@ -603,6 +609,12 @@ function loadSavedPreferences() {
 
     const rawStudioControls = localStorage.getItem('obs_blade_client_studio_mode_controls');
     state.clientStudioModeControls = rawStudioControls === null ? true : rawStudioControls === 'true';
+
+    const rawShowScenePreview = localStorage.getItem('obs_blade_show_scene_preview');
+    state.showScenePreview = rawShowScenePreview === null ? true : rawShowScenePreview === 'true';
+
+    const rawShowCurrentSceneTab = localStorage.getItem('obs_blade_show_current_scene_tab');
+    state.showCurrentSceneTab = rawShowCurrentSceneTab === null ? true : rawShowCurrentSceneTab === 'true';
 
     const rawShowSourceType = localStorage.getItem('obs_blade_show_source_type_in_list');
     state.showSourceTypeInList = rawShowSourceType === 'true'; // Default disabled
@@ -650,6 +662,26 @@ function applyClientStudioModeControls() {
   renderTopSceneButtons();
 }
 
+function applyScenePreviewVisibility() {
+  if (el.scenePreviewSection) {
+    el.scenePreviewSection.style.display = state.showScenePreview ? '' : 'none';
+  }
+  if (el.toggleScenePreview) {
+    el.toggleScenePreview.checked = state.showScenePreview;
+  }
+  if (!state.showScenePreview) {
+    isExpanderAutoRefreshRunning = false;
+  } else if (
+    el.chkExpanderAutoRefresh?.checked &&
+    state.isPreviewExpanded &&
+    state.obsStatus === 'connected' &&
+    document.visibilityState === 'visible' &&
+    !isExpanderAutoRefreshRunning
+  ) {
+    runExpanderAutoRefreshLoop();
+  }
+}
+
 async function requestWakeLock() {
   if (!('wakeLock' in navigator)) {
     console.info('[WakeLock] Screen Wake Lock API is not supported in this browser.');
@@ -691,7 +723,12 @@ async function handleTabActive() {
 
   // Resume paused 5 FPS preview loops when tab returns to foreground
   if (document.visibilityState === 'visible' && state.obsStatus === 'connected') {
-    if (el.chkExpanderAutoRefresh?.checked && state.isPreviewExpanded && !isExpanderAutoRefreshRunning) {
+    if (
+      state.showScenePreview &&
+      el.chkExpanderAutoRefresh?.checked &&
+      state.isPreviewExpanded &&
+      !isExpanderAutoRefreshRunning
+    ) {
       runExpanderAutoRefreshLoop();
     }
     if (
@@ -1625,6 +1662,38 @@ function setupEventListeners() {
       } catch (_) {}
 
       applyClientStudioModeControls();
+    });
+  }
+
+  if (el.toggleScenePreview) {
+    el.toggleScenePreview.addEventListener('change', (e) => {
+      state.showScenePreview = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_show_scene_preview',
+          String(state.showScenePreview)
+        );
+      } catch (_) {}
+
+      applyScenePreviewVisibility();
+    });
+  }
+
+  if (el.toggleCurrentSceneTab) {
+    el.toggleCurrentSceneTab.addEventListener('change', (e) => {
+      state.showCurrentSceneTab = e.target.checked;
+      try {
+        localStorage.setItem(
+          'obs_blade_show_current_scene_tab',
+          String(state.showCurrentSceneTab)
+        );
+      } catch (_) {}
+
+      const prevSelected = state.selectedCategoryScene;
+      renderCategoryGrid();
+      if (state.selectedCategoryScene !== prevSelected && state.selectedCategoryScene) {
+        loadSourcesForScene(state.selectedCategoryScene);
+      }
     });
   }
 
@@ -3560,6 +3629,10 @@ function renderCategoryGrid() {
     .reverse()
     .filter((s) => !state.hiddenSceneTabs.has(s.sceneName));
 
+  if (!state.showCurrentSceneTab && state.selectedCategoryScene === '__CURRENT__' && visibleTabs.length > 0) {
+    state.selectedCategoryScene = visibleTabs[0].sceneName;
+  }
+
   visibleTabs.forEach((scene) => {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -3581,6 +3654,8 @@ function renderCategoryGrid() {
 
     el.categoryTextGrid.appendChild(btn);
   });
+
+  if (!state.showCurrentSceneTab) return;
 
   // 2. Dynamic "Current" Scene Tab as Last Tab (shows active Program / Preview output sources)
   const currentTarget = getCurrentTargetScene();
@@ -5225,6 +5300,7 @@ async function runExpanderAutoRefreshLoop() {
   try {
     while (
       isExpanderAutoRefreshRunning &&
+      state.showScenePreview &&
       document.visibilityState === 'visible' &&
       el.chkExpanderAutoRefresh &&
       el.chkExpanderAutoRefresh.checked &&
@@ -7864,6 +7940,12 @@ function openSettingsModal() {
   }
   if (el.toggleClientStudio) {
     el.toggleClientStudio.checked = state.clientStudioModeControls;
+  }
+  if (el.toggleScenePreview) {
+    el.toggleScenePreview.checked = state.showScenePreview;
+  }
+  if (el.toggleCurrentSceneTab) {
+    el.toggleCurrentSceneTab.checked = state.showCurrentSceneTab;
   }
   if (el.toggleShowSourceType) {
     el.toggleShowSourceType.checked = state.showSourceTypeInList;

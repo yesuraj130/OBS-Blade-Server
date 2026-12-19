@@ -129,7 +129,7 @@
     </section>
 
     <!-- 3. Collapsible "Current OBS scene preview" Section -->
-    <section>
+    <section id="scene-preview-section">
       <div id="preview-toggle-bar" class="preview-accordion-header">
         <span class="preview-accordion-title">Current OBS scene preview</span>
         <svg id="preview-chevron" class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -249,6 +249,30 @@
             </div>
             <label class="switch-control" for="toggle-client-studio" title="Toggle Studio Mode Controls">
               <input type="checkbox" id="toggle-client-studio" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <!-- Current OBS Scene Preview Toggle Row -->
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <span class="settings-row-label">Current OBS Scene Preview</span>
+              <span class="settings-row-desc">Show the collapsible "Current OBS scene preview" section on the dashboard.</span>
+            </div>
+            <label class="switch-control" for="toggle-scene-preview" title="Toggle Current OBS Scene Preview">
+              <input type="checkbox" id="toggle-scene-preview" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <!-- Current (Scene) Tab Toggle Row -->
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <span class="settings-row-label">Current (Scene) Tab</span>
+              <span class="settings-row-desc">Show the dynamic Current scene tab at the end of the lower scene tabs.</span>
+            </div>
+            <label class="switch-control" for="toggle-current-scene-tab" title="Toggle Current (Scene) Tab">
+              <input type="checkbox" id="toggle-current-scene-tab" checked />
               <span class="switch-slider"></span>
             </label>
           </div>
