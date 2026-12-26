@@ -106,6 +106,7 @@ const el = {
   categoryTextGrid: document.getElementById('category-text-grid'),
 
   // Sources List
+  sourcesListScroll: document.getElementById('sources-list-scroll'),
   sourcesListContainer: document.getElementById('sources-list-container'),
 
   // Three-dots Anchored Dropdown Menu
@@ -584,6 +585,7 @@ export function init() {
   applyClientStudioModeControls();
   applyScenePreviewVisibility();
   applyAdvancedOptionsVisibility();
+  setupSourcesColumnLayoutObserver();
   setupEventListeners();
   setupObsEvents();
 
@@ -5175,6 +5177,75 @@ function renderSourcesList(sceneName, items) {
     });
 
     el.sourcesListContainer.appendChild(row);
+  });
+
+  updateSourcesListColumnLayout();
+}
+
+let sourcesColumnLayoutObserver = null;
+
+function updateSourcesListColumnLayout() {
+  const container = el.sourcesListContainer;
+  const scrollEl = el.sourcesListScroll;
+  if (!container || !scrollEl) return;
+
+  const isLandscape = window.matchMedia('(orientation: landscape)').matches;
+  const rows = container.querySelectorAll('.source-item-row-blade');
+
+  if (!isLandscape || rows.length === 0) {
+    container.classList.remove('cols-auto', 'cols-balanced');
+    return;
+  }
+
+  const scrollStyle = getComputedStyle(scrollEl);
+  const padY =
+    (parseFloat(scrollStyle.paddingTop) || 0) +
+    (parseFloat(scrollStyle.paddingBottom) || 0);
+  const availableHeight = Math.max(0, scrollEl.clientHeight - padY);
+  const availableWidth = scrollEl.clientWidth;
+  const colCount = Math.max(1, Math.floor(availableWidth / 320));
+
+  if (colCount <= 1 || availableHeight <= 0) {
+    container.classList.remove('cols-auto', 'cols-balanced');
+    return;
+  }
+
+  // Greedily simulate CSS column-fill: auto packing into colCount columns
+  let col = 0;
+  let colUsed = 0;
+  let fitsInAllCols = true;
+
+  for (let i = 0; i < rows.length; i++) {
+    const h = rows[i].offsetHeight;
+    if (colUsed > 0 && colUsed + h > availableHeight) {
+      col++;
+      colUsed = 0;
+      if (col >= colCount) {
+        fitsInAllCols = false;
+        break;
+      }
+    }
+    colUsed += h;
+  }
+
+  container.classList.toggle('cols-auto', fitsInAllCols);
+  container.classList.toggle('cols-balanced', !fitsInAllCols);
+}
+
+function setupSourcesColumnLayoutObserver() {
+  const scrollEl = el.sourcesListScroll;
+  if (!scrollEl) return;
+
+  if (typeof ResizeObserver === 'function' && !sourcesColumnLayoutObserver) {
+    sourcesColumnLayoutObserver = new ResizeObserver(() => {
+      updateSourcesListColumnLayout();
+    });
+    sourcesColumnLayoutObserver.observe(scrollEl);
+  }
+
+  window.addEventListener('resize', updateSourcesListColumnLayout);
+  window.addEventListener('orientationchange', () => {
+    setTimeout(updateSourcesListColumnLayout, 100);
   });
 }
 

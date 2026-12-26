@@ -104,55 +104,57 @@
       </div>
     </div>
 
-    <!-- 2. Top Scene Buttons Grid Section -->
-    <section class="scenes-top-section">
-      <div id="scenes-grid-top" class="scenes-grid-4col">
-        <!-- Dynamically rendered buttons -->
-      </div>
+    <div class="dashboard-top-controls">
+      <!-- 2. Top Scene Buttons Grid Section -->
+      <section class="scenes-top-section">
+        <div id="scenes-grid-top" class="scenes-grid-4col">
+          <!-- Dynamically rendered buttons -->
+        </div>
 
-      <!-- Studio Mode Row: Checkbox on left + Oval Transition Button on right -->
-      <div id="studio-mode-row-container" class="studio-mode-row">
-        <div id="studio-mode-toggle" class="studio-mode-checkbox-group">
-          <div id="checkbox-studio" class="checkbox-custom">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3">
-              <polyline points="20 6 9 17 4 12"/>
-            </svg>
+        <!-- Studio Mode Row: Checkbox on left + Oval Transition Button on right -->
+        <div id="studio-mode-row-container" class="studio-mode-row">
+          <div id="studio-mode-toggle" class="studio-mode-checkbox-group">
+            <div id="checkbox-studio" class="checkbox-custom">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3">
+                <polyline points="20 6 9 17 4 12"/>
+              </svg>
+            </div>
+            <span class="studio-mode-label">Studio Mode</span>
           </div>
-          <span class="studio-mode-label">Studio Mode</span>
+
+          <!-- Oval Transition Button (shown when Studio Mode is checked) -->
+          <button id="btn-trigger-transition" type="button" class="btn-transition-oval" title="Transition Staged Scene to Live Program">
+            Transition
+          </button>
         </div>
+      </section>
 
-        <!-- Oval Transition Button (shown when Studio Mode is checked) -->
-        <button id="btn-trigger-transition" type="button" class="btn-transition-oval" title="Transition Staged Scene to Live Program">
-          Transition
-        </button>
-      </div>
-    </section>
-
-    <!-- 3. Collapsible "Current OBS scene preview" Section -->
-    <section id="scene-preview-section">
-      <div id="preview-toggle-bar" class="preview-accordion-header">
-        <span class="preview-accordion-title">Current OBS scene preview</span>
-        <svg id="preview-chevron" class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-          <polyline points="6 9 12 15 18 9"/>
-        </svg>
-      </div>
-      <div id="preview-accordion-body" class="preview-accordion-body">
-        <img id="preview-live-img" style="display: none;" alt="Live Scene Preview" />
-        <div id="preview-empty-text" style="color: var(--obs-text-gray); font-size: 13px;">Tap Refresh to load preview</div>
-        <div class="preview-accordion-controls">
-          <label class="preview-auto-refresh-label" for="chk-expander-auto-refresh" title="Auto-refresh live frame (max 5 FPS)">
-            <input type="checkbox" id="chk-expander-auto-refresh" class="preview-auto-checkbox" />
-            <span class="preview-auto-text">Auto Refresh (5 FPS)</span>
-          </label>
-          <button id="btn-preview-refresh" type="button" class="btn-refresh-overlay">↻ Refresh</button>
+      <!-- 3. Collapsible "Current OBS scene preview" Section -->
+      <section id="scene-preview-section">
+        <div id="preview-toggle-bar" class="preview-accordion-header">
+          <span class="preview-accordion-title">Current OBS scene preview</span>
+          <svg id="preview-chevron" class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
         </div>
-      </div>
-    </section>
+        <div id="preview-accordion-body" class="preview-accordion-body">
+          <img id="preview-live-img" style="display: none;" alt="Live Scene Preview" />
+          <div id="preview-empty-text" style="color: var(--obs-text-gray); font-size: 13px;">Tap Refresh to load preview</div>
+          <div class="preview-accordion-controls">
+            <label class="preview-auto-refresh-label" for="chk-expander-auto-refresh" title="Auto-refresh live frame (max 5 FPS)">
+              <input type="checkbox" id="chk-expander-auto-refresh" class="preview-auto-checkbox" />
+              <span class="preview-auto-text">Auto Refresh (5 FPS)</span>
+            </label>
+            <button id="btn-preview-refresh" type="button" class="btn-refresh-overlay">↻ Refresh</button>
+          </div>
+        </div>
+      </section>
 
-    <!-- 4. Category / Scene Text Grid (Lower Scene Tabs) -->
-    <section id="category-text-grid" class="category-text-grid">
-      <!-- Dynamically rendered scene links with selected one in blue -->
-    </section>
+      <!-- 4. Category / Scene Text Grid (Lower Scene Tabs) -->
+      <section id="category-text-grid" class="category-text-grid">
+        <!-- Dynamically rendered scene links with selected one in blue -->
+      </section>
+    </div>
 
     <!-- 5. Pure Black Sources List -->
     <section class="sources-list-section">
@@ -163,8 +165,10 @@
           <span>Add Source</span>
         </button>
       </div>
-      <div id="sources-list-container">
-        <!-- Dynamically rendered source rows with eye & filter icons -->
+      <div id="sources-list-scroll" class="sources-list-scroll">
+        <div id="sources-list-container">
+          <!-- Dynamically rendered source rows with eye & filter icons -->
+        </div>
       </div>
     </section>
 

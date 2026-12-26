@@ -31,12 +31,11 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   background-color: var(--obs-bg);
   color: var(--obs-text-white);
-  min-height: 100vh;
-  min-height: 100dvh;
+  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
-  overflow-x: hidden;
-  padding-bottom: calc(var(--safe-bottom) + 20px);
+  overflow: hidden;
 }
 
 /* 1. Top App Bar */
@@ -51,6 +50,7 @@ body {
   position: sticky;
   top: 0;
   z-index: 50;
+  flex-shrink: 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
 }
 
@@ -170,6 +170,15 @@ body {
   .nav-pwa-install-btn {
     padding: 0 8px;
   }
+}
+
+/* Top Controls Wrapper (Scene Buttons + Preview + Lower Tabs, capped at 50% height) */
+.dashboard-top-controls {
+  flex: 0 0 auto;
+  max-height: 50%;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* 2. Top Scene Buttons Grid */
@@ -459,18 +468,25 @@ body {
 /* 5. Pure Black Sources List */
 .sources-list-section {
   background-color: #000000;
-  flex: 1;
+  flex: 1 1 0%;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+}
+
+.sources-list-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: calc(var(--safe-bottom) + 20px);
 }
 
 #sources-list-container {
-  overflow-y: auto;
-  overscroll-behavior-y: auto;
-  -webkit-overflow-scrolling: touch;
-  max-height: 60vh;
-  max-height: clamp(260px, 60dvh, calc(100dvh - 52px - var(--safe-top)));
+  min-height: 0;
 }
 
 .source-item-row-blade {
@@ -483,10 +499,20 @@ body {
 }
 
 @media (orientation: landscape) {
-  #sources-list-container {
+  #sources-list-container.cols-auto,
+  #sources-list-container.cols-balanced {
     column-width: 320px;
     column-gap: 0;
     column-rule: 1px solid #11141b;
+  }
+
+  #sources-list-container.cols-auto {
+    height: 100%;
+    column-fill: auto;
+  }
+
+  #sources-list-container.cols-balanced {
+    height: auto;
     column-fill: balance;
   }
 
