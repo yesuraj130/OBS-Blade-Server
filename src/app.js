@@ -987,8 +987,13 @@ function scheduleObsReconnect() {
   }, delay);
 }
 
-async function syncObsInitialState() {
+async function syncObsInitialState({ onlyIfChanged = false } = {}) {
   try {
+    const prevStudioMode = state.studioMode;
+    const prevProgramScene = state.currentProgramScene;
+    const prevPreviewScene = state.currentPreviewScene;
+    const prevSceneKey = state.scenes.map((s) => s.sceneName).join('\0');
+
     const [studioMode, sceneList, streamStatus, recordStatus] = await Promise.all([
       state.obs.call('GetStudioModeEnabled').catch(() => ({ studioModeEnabled: false })),
       state.obs.call('GetSceneList').catch(() => ({ scenes: [] })),
@@ -1019,10 +1024,29 @@ async function syncObsInitialState() {
       state.selectedCategoryScene = '__CURRENT__';
     }
 
-    syncStudioModeCheckbox();
-    renderTopSceneButtons();
-    renderCategoryGrid();
-    loadSourcesForScene(state.selectedCategoryScene);
+    const nextSceneKey = state.scenes.map((s) => s.sceneName).join('\0');
+    const studioChanged = prevStudioMode !== state.studioMode;
+    const scenesChanged = prevSceneKey !== nextSceneKey;
+    const activeSceneChanged =
+      prevProgramScene !== state.currentProgramScene ||
+      prevPreviewScene !== state.currentPreviewScene;
+    const hasChanges = studioChanged || scenesChanged || activeSceneChanged;
+
+    if (!onlyIfChanged || studioChanged) {
+      syncStudioModeCheckbox();
+    }
+    if (!onlyIfChanged || hasChanges || el.scenesGridTop.children.length === 0) {
+      renderTopSceneButtons();
+    }
+    if (!onlyIfChanged || hasChanges || el.categoryTextGrid.children.length === 0) {
+      renderCategoryGrid();
+    }
+    const sourcesUnrendered = el.sourcesListContainer.children.length === 0;
+    const currentTabAffected =
+      state.selectedCategoryScene === '__CURRENT__' && (activeSceneChanged || studioChanged);
+    if (!onlyIfChanged || scenesChanged || currentTabAffected || sourcesUnrendered) {
+      loadSourcesForScene(state.selectedCategoryScene);
+    }
   } catch (err) {
     console.warn('[OBS Client] Initial sync warning:', err);
   }
@@ -1102,8 +1126,8 @@ async function checkObsConnectionHealth() {
       setTimeout(() => reject(new Error('Health check timeout')), 1800)
     );
     await Promise.race([pingPromise, timeoutPromise]);
-    // Active! Re-sync initial state to reflect any background updates
-    await syncObsInitialState();
+    // Active! Re-sync initial state only if anything changed
+    await syncObsInitialState({ onlyIfChanged: true });
     return true;
   } catch (err) {
     console.warn('[OBS Client] Socket failed health check (zombie/silent drop). Reconnecting...', err);
@@ -3560,14 +3584,23 @@ function syncStudioModeCheckbox() {
 // OBS WebSocket v5 returns scenes array from bottom to top.
 // We reverse the array to match OBS Studio's top-to-bottom dock order 1:1.
 function renderTopSceneButtons() {
-  el.scenesGridTop.innerHTML = '';
-
   const visibleScenes = state.scenes
     .slice()
     .reverse()
     .filter((s) => !state.hiddenSceneButtons.has(s.sceneName));
 
-  visibleScenes.forEach((scene) => {
+  const existingByName = new Map();
+  Array.from(el.scenesGridTop.children).forEach((child) => {
+    const name = child.dataset?.sceneName;
+    if (name !== undefined) {
+      existingByName.set(name, child);
+    }
+  });
+
+  const keepNames = new Set();
+
+  visibleScenes.forEach((scene, index) => {
+    keepNames.add(scene.sceneName);
     const isProgram = scene.sceneName === state.currentProgramScene;
     const isPreview =
       state.clientStudioModeControls &&
@@ -3575,40 +3608,57 @@ function renderTopSceneButtons() {
       scene.sceneName === state.currentPreviewScene &&
       !isProgram;
 
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `scene-block-btn ${isProgram ? 'active-program' : ''} ${isPreview ? 'active-preview' : ''}`;
-    btn.textContent = scene.sceneName;
+    let btn = existingByName.get(scene.sceneName);
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'scene-block-btn';
+      btn.dataset.sceneName = scene.sceneName;
+      btn.textContent = scene.sceneName;
 
-    // Attach right-click and long-press context menu (rename, filters, delete, new)
-    attachLongPressAndContextMenu(btn, (x, y) => {
-      openSceneContextMenu(x, y, scene.sceneName);
-    });
+      // Attach right-click and long-press context menu (rename, filters, delete, new)
+      attachLongPressAndContextMenu(btn, (x, y) => {
+        openSceneContextMenu(x, y, btn.dataset.sceneName);
+      });
 
-    btn.addEventListener('click', async (e) => {
-      e.preventDefault();
-      try {
-        if (state.clientStudioModeControls && state.studioMode) {
-          await state.obs.call('SetCurrentPreviewScene', { sceneName: scene.sceneName });
-          state.currentPreviewScene = scene.sceneName;
-        } else {
-          // Direct Program output switch (no preview monitoring on client)
-          await state.obs.call('SetCurrentProgramScene', { sceneName: scene.sceneName });
-          state.currentProgramScene = scene.sceneName;
+      btn.addEventListener('click', async (e) => {
+        e.preventDefault();
+        const targetScene = btn.dataset.sceneName;
+        try {
+          if (state.clientStudioModeControls && state.studioMode) {
+            await state.obs.call('SetCurrentPreviewScene', { sceneName: targetScene });
+            state.currentPreviewScene = targetScene;
+          } else {
+            // Direct Program output switch (no preview monitoring on client)
+            await state.obs.call('SetCurrentProgramScene', { sceneName: targetScene });
+            state.currentProgramScene = targetScene;
+          }
+          // Do not force-track current scene in individual scene tabs
+          renderTopSceneButtons();
+          renderCategoryGrid();
+
+          if (state.selectedCategoryScene === '__CURRENT__') {
+            loadSourcesForScene('__CURRENT__');
+          }
+        } catch (err) {
+          console.error(err);
         }
-        // Do not force-track current scene in individual scene tabs
-        renderTopSceneButtons();
-        renderCategoryGrid();
+      });
+    }
 
-        if (state.selectedCategoryScene === '__CURRENT__') {
-          loadSourcesForScene('__CURRENT__');
-        }
-      } catch (err) {
-        console.error(err);
-      }
-    });
+    btn.classList.toggle('active-program', isProgram);
+    btn.classList.toggle('active-preview', isPreview);
 
-    el.scenesGridTop.appendChild(btn);
+    if (el.scenesGridTop.children[index] !== btn) {
+      el.scenesGridTop.insertBefore(btn, el.scenesGridTop.children[index] || null);
+    }
+  });
+
+  Array.from(el.scenesGridTop.children).forEach((child) => {
+    const name = child.dataset?.sceneName;
+    if (name === undefined || !keepNames.has(name)) {
+      child.remove();
+    }
   });
 }
 
@@ -3623,8 +3673,6 @@ function getCurrentTargetScene() {
 // OBS WebSocket v5 returns scenes array from bottom to top.
 // We reverse the array to match OBS Studio's top-to-bottom dock order 1:1.
 function renderCategoryGrid() {
-  el.categoryTextGrid.innerHTML = '';
-
   // 1. Individual Pinned Scene Tabs (matching OBS Studio GUI scene order)
   const visibleTabs = state.scenes
     .slice()
@@ -3635,56 +3683,79 @@ function renderCategoryGrid() {
     state.selectedCategoryScene = visibleTabs[0].sceneName;
   }
 
-  visibleTabs.forEach((scene) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    const isSelected = state.selectedCategoryScene === scene.sceneName;
-    btn.className = `category-text-btn ${isSelected ? 'selected' : ''}`;
-    btn.textContent = scene.sceneName;
-
-    // Attach right-click and long-press context menu
-    attachLongPressAndContextMenu(btn, (x, y) => {
-      openSceneContextMenu(x, y, scene.sceneName);
-    });
-
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      state.selectedCategoryScene = scene.sceneName;
-      renderCategoryGrid();
-      loadSourcesForScene(scene.sceneName);
-    });
-
-    el.categoryTextGrid.appendChild(btn);
-  });
-
-  if (!state.showCurrentSceneTab) return;
-
-  // 2. Dynamic "Current" Scene Tab as Last Tab (shows active Program / Preview output sources)
-  const currentTarget = getCurrentTargetScene();
-  const isCurrentActive = state.selectedCategoryScene === '__CURRENT__';
-
-  const btnCurrent = document.createElement('button');
-  btnCurrent.type = 'button';
-  btnCurrent.className = `category-text-btn ${isCurrentActive ? 'selected' : ''}`;
-  btnCurrent.innerHTML = currentTarget
-    ? `Current <span class="tab-scene-hint">(${escapeHtml(currentTarget)})</span>`
-    : `Current`;
-  btnCurrent.title = `Current Program/Preview Output: ${currentTarget || 'None'}`;
-
-  if (currentTarget) {
-    attachLongPressAndContextMenu(btnCurrent, (x, y) => {
-      openSceneContextMenu(x, y, currentTarget);
-    });
+  const desiredTabs = visibleTabs.map((scene) => scene.sceneName);
+  if (state.showCurrentSceneTab) {
+    desiredTabs.push('__CURRENT__');
   }
 
-  btnCurrent.addEventListener('click', (e) => {
-    e.preventDefault();
-    state.selectedCategoryScene = '__CURRENT__';
-    renderCategoryGrid();
-    loadSourcesForScene('__CURRENT__');
+  const existingByKey = new Map();
+  Array.from(el.categoryTextGrid.children).forEach((child) => {
+    const key = child.dataset?.sceneTab;
+    if (key !== undefined) {
+      existingByKey.set(key, child);
+    }
   });
 
-  el.categoryTextGrid.appendChild(btnCurrent);
+  const keepKeys = new Set(desiredTabs);
+  const currentTarget = getCurrentTargetScene();
+
+  desiredTabs.forEach((tabKey, index) => {
+    const isCurrentTab = tabKey === '__CURRENT__';
+    const isSelected = state.selectedCategoryScene === tabKey;
+
+    let btn = existingByKey.get(tabKey);
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'category-text-btn';
+      btn.dataset.sceneTab = tabKey;
+
+      if (!isCurrentTab) {
+        btn.textContent = tabKey;
+      }
+
+      // Attach right-click and long-press context menu
+      attachLongPressAndContextMenu(btn, (x, y) => {
+        const key = btn.dataset.sceneTab;
+        const target = key === '__CURRENT__' ? getCurrentTargetScene() : key;
+        if (target) {
+          openSceneContextMenu(x, y, target);
+        }
+      });
+
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        const key = btn.dataset.sceneTab;
+        state.selectedCategoryScene = key;
+        renderCategoryGrid();
+        loadSourcesForScene(key);
+      });
+    }
+
+    btn.classList.toggle('selected', isSelected);
+
+    if (isCurrentTab) {
+      const targetStr = currentTarget || '';
+      if (btn.dataset.renderedTarget !== targetStr) {
+        btn.dataset.renderedTarget = targetStr;
+        btn.innerHTML = targetStr
+          ? `Current <span class="tab-scene-hint">(${escapeHtml(targetStr)})</span>`
+          : `Current`;
+        btn.title = `Current Program/Preview Output: ${targetStr || 'None'}`;
+      }
+    }
+
+    if (el.categoryTextGrid.children[index] !== btn) {
+      el.categoryTextGrid.insertBefore(btn, el.categoryTextGrid.children[index] || null);
+    }
+  });
+
+  Array.from(el.categoryTextGrid.children).forEach((child) => {
+    const key = child.dataset?.sceneTab;
+    if (key === undefined || !keepKeys.has(key)) {
+      child.remove();
+    }
+  });
 }
 
 // 5. Load and Render Sources in Pure Black List
