@@ -5204,6 +5204,7 @@ function renderSourcesList(sceneName, items) {
         No sources in "${escapeHtml(sceneName)}"
       </div>
     `;
+    updateSourcesListColumnLayout();
     return;
   }
 
@@ -5368,6 +5369,15 @@ function renderSourcesList(sceneName, items) {
 }
 
 let sourcesColumnLayoutObserver = null;
+let sourcesColumnLayoutRafId = null;
+
+function scheduleSourcesColumnLayoutUpdate() {
+  if (sourcesColumnLayoutRafId !== null) return;
+  sourcesColumnLayoutRafId = requestAnimationFrame(() => {
+    sourcesColumnLayoutRafId = null;
+    updateSourcesListColumnLayout();
+  });
+}
 
 function updateSourcesListColumnLayout() {
   const container = el.sourcesListContainer;
@@ -5388,21 +5398,23 @@ function updateSourcesListColumnLayout() {
     (parseFloat(scrollStyle.paddingBottom) || 0);
   const availableHeight = Math.max(0, scrollEl.clientHeight - padY);
   const availableWidth = scrollEl.clientWidth;
-  const colCount = Math.max(1, Math.floor(availableWidth / 320));
+  const colWidth = 320;
+  const colCount = Math.max(1, Math.floor(availableWidth / colWidth));
 
   if (colCount <= 1 || availableHeight <= 0) {
     container.classList.remove('cols-auto', 'cols-balanced');
     return;
   }
 
-  // Greedily simulate CSS column-fill: auto packing into colCount columns
+  // Greedily simulate CSS column-fill: auto packing using sub-pixel heights + 2px safety margin
+  const effectiveHeight = Math.max(0, availableHeight - 2);
   let col = 0;
   let colUsed = 0;
   let fitsInAllCols = true;
 
   for (let i = 0; i < rows.length; i++) {
-    const h = rows[i].offsetHeight;
-    if (colUsed > 0 && colUsed + h > availableHeight) {
+    const h = rows[i].getBoundingClientRect().height;
+    if (colUsed > 0 && colUsed + h > effectiveHeight) {
       col++;
       colUsed = 0;
       if (col >= colCount) {
@@ -5415,6 +5427,12 @@ function updateSourcesListColumnLayout() {
 
   container.classList.toggle('cols-auto', fitsInAllCols);
   container.classList.toggle('cols-balanced', !fitsInAllCols);
+
+  // Authoritative browser check: never leave hidden horizontal column overflow in cols-auto
+  if (fitsInAllCols && container.scrollWidth > scrollEl.clientWidth + 1) {
+    container.classList.remove('cols-auto');
+    container.classList.add('cols-balanced');
+  }
 }
 
 function setupSourcesColumnLayoutObserver() {
@@ -5423,14 +5441,14 @@ function setupSourcesColumnLayoutObserver() {
 
   if (typeof ResizeObserver === 'function' && !sourcesColumnLayoutObserver) {
     sourcesColumnLayoutObserver = new ResizeObserver(() => {
-      updateSourcesListColumnLayout();
+      scheduleSourcesColumnLayoutUpdate();
     });
     sourcesColumnLayoutObserver.observe(scrollEl);
   }
 
-  window.addEventListener('resize', updateSourcesListColumnLayout);
+  window.addEventListener('resize', scheduleSourcesColumnLayoutUpdate);
   window.addEventListener('orientationchange', () => {
-    setTimeout(updateSourcesListColumnLayout, 100);
+    setTimeout(scheduleSourcesColumnLayoutUpdate, 100);
   });
 }
 
