@@ -6342,7 +6342,7 @@ let hikJoystickDeflection = { x: 0, y: 0 };
 let isJoystickDragging = false;
 
 // --- obs-ptz (v1.0.0-beta5) Hardware / ONVIF PTZ Adapter ---
-const OBS_PTZ_VENDOR_CANDIDATES = ['ca.secretlab.obs-ptz', 'obs-ptz', 'ptz-controls'];
+const OBS_PTZ_VENDOR_CANDIDATES = ['obs-ptz', 'ca.secretlab.obs-ptz', 'ptz-controls'];
 const OBS_PTZ_SOURCE_MAP_KEY = 'obs_blade_ptz_hw_map_v1';
 const OBS_PTZ_MOVE_THROTTLE_MS = 120;
 const OBS_PTZ_PREVIEW_POLL_MS = 450;
@@ -6373,7 +6373,10 @@ const obsPtzState = {
   activeDeviceId: '',
   position: { pan: 0, tilt: 0, zoom: 0 },
   connected: false,
+  features: null,
   presets: [],
+  presetStores: null,
+  showAllPresets: false,
   isZeroBasedPresets: true,
   listReqName: null,
   moveReqName: null,
@@ -6423,7 +6426,10 @@ function resetObsPtzState(stopTimers = true) {
   obsPtzState.activeDeviceId = '';
   obsPtzState.position = { pan: 0, tilt: 0, zoom: 0 };
   obsPtzState.connected = false;
+  obsPtzState.features = null;
   obsPtzState.presets = [];
+  obsPtzState.presetStores = null;
+  obsPtzState.showAllPresets = false;
   obsPtzState.isZeroBasedPresets = true;
   obsPtzState.listReqName = null;
   obsPtzState.moveReqName = null;
@@ -6514,7 +6520,13 @@ async function callObsPtzVendor(requestType, requestData = {}) {
     requestType,
     requestData,
   });
-  return res?.responseData || {};
+  const data = res?.responseData || {};
+  if (data && typeof data === 'object' && data.error) {
+    const err = new Error(String(data.message || data.error));
+    err.vendorError = String(data.error);
+    throw err;
+  }
+  return data;
 }
 
 async function callObsPtzVendorFallback(cacheKey, requestNames, requestData = {}) {
@@ -6530,8 +6542,17 @@ async function callObsPtzVendorFallback(cacheKey, requestNames, requestData = {}
     } catch (err) {
       lastErr = err;
       const msg = String(err?.message || '').toLowerCase();
+      const vErr = String(err?.vendorError || '').toLowerCase();
       // Only try next candidate if the request name itself isn't registered
-      if (!msg.includes('not found') && !msg.includes('unknown') && !msg.includes('no request') && err?.code !== 600 && err?.code !== 604) {
+      const isMissingReq =
+        vErr === 'unknown_request' ||
+        vErr === 'not_found' ||
+        msg.includes('not found') ||
+        msg.includes('unknown') ||
+        msg.includes('no request') ||
+        err?.code === 600 ||
+        err?.code === 604;
+      if (!isMissingReq) {
         throw err;
       }
     }
@@ -6541,12 +6562,14 @@ async function callObsPtzVendorFallback(cacheKey, requestNames, requestData = {}
 
 function normalizeObsPtzDevice(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const id = raw.device_id ?? raw.deviceId ?? raw.id ?? raw.name ?? raw.device_name;
-  const name = String(raw.name ?? raw.device_name ?? raw.label ?? id ?? 'Camera');
+  const id = raw.device ?? raw.device_id ?? raw.deviceId ?? raw.id ?? raw.name ?? raw.device_name;
+  const source = String(raw.source || '').trim();
+  const name = String(raw.name ?? raw.device_name ?? raw.label ?? source ?? id ?? 'Camera');
   if (id === undefined || id === null || id === '') return null;
   return {
     id: String(id),
     name,
+    source,
     connected: raw.connected !== false && raw.state !== 'disconnected',
     type: String(raw.type || raw.protocol || 'ONVIF'),
     raw,
@@ -6621,12 +6644,16 @@ function findMatchingHwDeviceId(sourceName, rtspHost = '', allowFirstFallback = 
     return String(savedId);
   }
 
-  // 2. Exact case-insensitive name match
+  // 2. Exact case-insensitive OBS source match (obs-ptz v0.10 returns raw.source)
   const srcLower = String(sourceName || '').trim().toLowerCase();
+  const bySource = srcLower ? list.find((d) => d.source && d.source.trim().toLowerCase() === srcLower) : null;
+  if (bySource) return bySource.id;
+
+  // 3. Exact case-insensitive device name match
   const exact = srcLower ? list.find((d) => d.name.trim().toLowerCase() === srcLower) : null;
   if (exact) return exact.id;
 
-  // 3. RTSP host IP match
+  // 4. RTSP host IP match
   const hostLower = String(rtspHost || '').trim().toLowerCase();
   if (hostLower) {
     const byHost = list.find((d) => {
@@ -6636,9 +6663,13 @@ function findMatchingHwDeviceId(sourceName, rtspHost = '', allowFirstFallback = 
     if (byHost) return byHost.id;
   }
 
-  // 4. Partial name match
+  // 5. Partial source/name match
   const partial = srcLower
-    ? list.find((d) => d.name.toLowerCase().includes(srcLower) || srcLower.includes(d.name.toLowerCase()))
+    ? list.find((d) => {
+        const s = (d.source || '').toLowerCase();
+        const n = (d.name || '').toLowerCase();
+        return (s && (s.includes(srcLower) || srcLower.includes(s))) || n.includes(srcLower) || srcLower.includes(n);
+      })
     : null;
   if (partial) return partial.id;
 
@@ -6649,13 +6680,11 @@ function buildHwDevicePayload(deviceId, extra = {}) {
   const dev = obsPtzState.devices.find((d) => d.id === String(deviceId));
   const raw = dev?.raw || {};
   const payload = { ...extra };
-  if ('device_id' in raw) payload.device_id = raw.device_id;
+  if ('device' in raw) payload.device = raw.device;
+  else if ('device_id' in raw) payload.device_id = raw.device_id;
   else if ('deviceId' in raw) payload.deviceId = raw.deviceId;
   else if ('id' in raw) payload.id = raw.id;
-  else payload.device_id = Number.isFinite(Number(deviceId)) && String(Number(deviceId)) === String(deviceId) ? Number(deviceId) : deviceId;
-  if (dev?.name && !('name' in payload) && !('device_name' in payload) && !('device_id' in raw) && !('id' in raw)) {
-    payload.name = dev.name;
-  }
+  else payload.device = String(deviceId);
   return payload;
 }
 
@@ -6669,7 +6698,7 @@ async function discoverObsPtzDevices() {
 
   const listCandidates = obsPtzState.listReqName
     ? [obsPtzState.listReqName]
-    : ['ptz_get_devices', 'ptz_device_list', 'get_devices', 'ptz_list_devices'];
+    : ['ptz_list_devices', 'ptz_get_devices', 'ptz_device_list', 'get_devices'];
   const vendors = obsPtzState.vendorName ? [obsPtzState.vendorName] : OBS_PTZ_VENDOR_CANDIDATES;
   let foundVendorWithUnknownReq = null;
   let lastErrMsg = '';
@@ -6682,11 +6711,19 @@ async function discoverObsPtzDevices() {
           requestType: reqName,
           requestData: {},
         });
+        const data = res?.responseData || res || {};
+        if (data && typeof data === 'object' && data.error) {
+          const vMsg = String(data.message || data.error);
+          lastErrMsg = vMsg;
+          obsPtzState.vendorName = vendor;
+          foundVendorWithUnknownReq = vendor;
+          continue;
+        }
         obsPtzState.vendorName = vendor;
         obsPtzState.listReqName = reqName;
         obsPtzState.available = true;
         obsPtzState.lastDiscoveryError = '';
-        const list = extractDeviceArrayFromResponse(res?.responseData || res)
+        const list = extractDeviceArrayFromResponse(data)
           .map(normalizeObsPtzDevice)
           .filter(Boolean);
         obsPtzState.devices = list;
@@ -6743,7 +6780,10 @@ function populateHwDeviceSelector(preferredSourceName, opts = {}) {
   list.forEach((dev) => {
     const opt = document.createElement('option');
     opt.value = dev.id;
-    opt.textContent = dev.name;
+    opt.textContent =
+      dev.source && dev.source.toLowerCase() !== dev.name.toLowerCase()
+        ? `${dev.source} — ${dev.name}`
+        : dev.name;
     el.selectPtzHwDevice.appendChild(opt);
   });
   el.selectPtzHwDevice.value = matchedId;
@@ -6972,7 +7012,8 @@ async function moveHwPtzAbsZoom(zoomVal) {
 
 function applyObsPtzStateData(data) {
   if (!data || typeof data !== 'object') return;
-  const pos = data.position || data;
+  const st = data.state && typeof data.state === 'object' ? data.state : data;
+  const pos = st.position || st;
   if (typeof pos.pan === 'number' || (pos.pan != null && Number.isFinite(Number(pos.pan)))) {
     obsPtzState.position.pan = Number(pos.pan);
   }
@@ -6982,13 +7023,21 @@ function applyObsPtzStateData(data) {
   if (typeof pos.zoom === 'number' || (pos.zoom != null && Number.isFinite(Number(pos.zoom)))) {
     obsPtzState.position.zoom = Number(pos.zoom);
   }
-  if (typeof data.connected === 'boolean') {
+  if (st.features && typeof st.features === 'object') {
+    obsPtzState.features = st.features;
+  }
+  if (typeof st.connected === 'boolean') {
+    obsPtzState.connected = st.connected;
+  } else if (typeof data.connected === 'boolean') {
     obsPtzState.connected = data.connected;
   } else if (typeof data.state === 'string') {
     obsPtzState.connected = data.state !== 'disconnected';
   }
   if (isHwPtzMode()) {
     updateHwPositionReadout();
+    if (el.btnPtzAutofocus && obsPtzState.features && obsPtzState.features.autofocus === false) {
+      el.btnPtzAutofocus.style.display = 'none';
+    }
   }
 }
 
@@ -7000,36 +7049,89 @@ async function fetchHwPtzState() {
       ['ptz_get_state', 'get_state'],
       buildHwDevicePayload(obsPtzState.activeDeviceId)
     );
-    obsPtzState.connected = true;
+    if (typeof data?.state?.connected !== 'boolean' && typeof data?.connected !== 'boolean') {
+      obsPtzState.connected = true;
+    }
     applyObsPtzStateData(data);
   } catch (err) {
     console.warn('[obs-ptz GetState Failed]', err?.message || err);
+    obsPtzState.connected = false;
+    updateHwStatusBadge();
   }
+}
+
+function parseSlotFromPresetId(rawId, fallbackSlot) {
+  if (typeof rawId === 'string') {
+    const m = rawId.match(/:(\d+)$/);
+    if (m) return Math.max(1, parseInt(m[1], 10));
+    const n = Number(rawId);
+    if (Number.isFinite(n)) return Math.max(1, n);
+  }
+  if (typeof rawId === 'number' && Number.isFinite(rawId)) {
+    return Math.max(1, rawId);
+  }
+  return Math.max(1, fallbackSlot);
 }
 
 function normalizeHwPreset(raw, idx, zeroBased = false) {
   if (raw == null) return null;
-  if (typeof raw === 'string') return { id: zeroBased ? idx : idx + 1, slot: idx + 1, name: raw };
+  if (typeof raw === 'string') {
+    const slot = parseSlotFromPresetId(raw, idx + 1);
+    return {
+      id: raw,
+      slot,
+      name: `Preset ${slot}`,
+      store: raw.includes(':') ? raw.split(':')[0] : 'camera',
+      thumbnail: '',
+      hasThumbnail: false,
+    };
+  }
   const rawId = raw.id ?? raw.preset_id ?? raw.presetId ?? raw.index ?? (zeroBased ? idx : idx + 1);
+  const isStringId = typeof rawId === 'string' && rawId.includes(':');
   const numericId = Number(rawId);
-  const computedSlot = Number.isFinite(numericId)
-    ? numericId + (zeroBased ? 1 : 0)
-    : idx + 1;
+  const computedSlot = isStringId
+    ? parseSlotFromPresetId(rawId, idx + 1)
+    : Number.isFinite(numericId)
+      ? numericId + (zeroBased ? 1 : 0)
+      : idx + 1;
   const slot = Number.isFinite(Number(raw.slot ?? raw.number))
     ? Number(raw.slot ?? raw.number)
     : Math.max(1, computedSlot);
+  const store = String(raw.store || (isStringId ? String(rawId).split(':')[0] : 'camera'));
+  const thumb = typeof raw.thumbnail === 'string' ? raw.thumbnail.trim() : '';
   return {
     id: rawId,
     slot,
-    name: String(raw.name || raw.label || `Preset ${slot}`),
+    name: String(raw.name || raw.camera_name || raw.label || `Preset ${slot}`),
+    store,
+    thumbnail: thumb,
+    hasThumbnail: !!thumb,
   };
 }
 
+function isDefaultVisibleHwPreset(preset) {
+  if (!preset) return false;
+  if (preset.store === 'local') return true;
+  if (preset.hasThumbnail) return true;
+  if (preset.slot <= 16) return true;
+  const name = String(preset.name || '').trim();
+  return !!(name && !/^Preset \d+$/i.test(name));
+}
+
 async function loadHwPresetThumbnail(preset, imgEl) {
-  if (!imgEl || !preset || obsPtzState.thumbsUnsupported || !obsPtzState.available || !obsPtzState.activeDeviceId) return;
+  if (!imgEl || !preset || !preset.hasThumbnail || obsPtzState.thumbsUnsupported || !obsPtzState.available || !obsPtzState.activeDeviceId) return;
   const cacheKey = `${obsPtzState.activeDeviceId}:${preset.id}`;
   if (obsPtzState.presetThumbs[cacheKey]) {
     imgEl.src = obsPtzState.presetThumbs[cacheKey];
+    imgEl.style.display = 'block';
+    return;
+  }
+  if (preset.thumbnail && (preset.thumbnail.startsWith('data:') || preset.thumbnail.length > 100)) {
+    const src = preset.thumbnail.startsWith('data:')
+      ? preset.thumbnail
+      : `data:image/jpeg;base64,${preset.thumbnail}`;
+    obsPtzState.presetThumbs[cacheKey] = src;
+    imgEl.src = src;
     imgEl.style.display = 'block';
     return;
   }
@@ -7037,7 +7139,7 @@ async function loadHwPresetThumbnail(preset, imgEl) {
     const data = await callObsPtzVendorFallback(
       'thumbReqName',
       ['ptz_preset_get_thumbnail', 'preset_get_thumbnail'],
-      buildHwDevicePayload(obsPtzState.activeDeviceId, { preset: preset.id, preset_id: preset.id, id: preset.id })
+      buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id, preset: preset.id })
     );
     const imgData = data?.imageData || data?.thumbnail || data?.image || (typeof data === 'string' ? data : '');
     if (imgData && typeof imgData === 'string') {
@@ -7050,9 +7152,89 @@ async function loadHwPresetThumbnail(preset, imgEl) {
     }
   } catch (err) {
     const msg = String(err?.message || '').toLowerCase();
-    if (msg.includes('not found') || msg.includes('unknown') || msg.includes('no request') || err?.code === 600 || err?.code === 604) {
+    const vErr = String(err?.vendorError || '').toLowerCase();
+    if (vErr === 'unknown_request' || msg.includes('not found') || msg.includes('unknown') || msg.includes('no request') || err?.code === 600 || err?.code === 604) {
       obsPtzState.thumbsUnsupported = true;
     }
+  }
+}
+
+function renderHwPtzPresetsList() {
+  if (!el.ptzPresetsListContainer) return;
+  const presets = obsPtzState.presets || [];
+  if (presets.length === 0) {
+    el.ptzPresetsListContainer.innerHTML = `
+      <div style="font-size: 11.5px; color: var(--obs-text-gray); padding: 10px 0; text-align: center;">
+        No camera presets found yet. Move the camera and click "Save Preset".
+      </div>
+    `;
+    return;
+  }
+
+  const visible = obsPtzState.showAllPresets
+    ? presets
+    : presets.filter(isDefaultVisibleHwPreset);
+  const displayList = visible.length > 0 ? visible : presets.slice(0, 16);
+  const hasHidden = presets.length > displayList.length || (obsPtzState.showAllPresets && presets.length > 16);
+
+  el.ptzPresetsListContainer.innerHTML = '';
+  displayList.forEach((preset) => {
+    const card = document.createElement('div');
+    card.className = 'ptz-preset-item-card';
+    card.innerHTML = `
+      <div class="ptz-preset-info-left">
+        <img class="ptz-preset-thumb" alt="" style="display: none;" />
+        <span class="filter-kind-pill" style="font-size: 10px;">#${escapeHtml(String(preset.slot))}</span>
+        <span class="ptz-preset-name">${escapeHtml(preset.name)}</span>
+      </div>
+      <div class="ptz-preset-actions-right">
+        <button type="button" class="btn-ptz-preset-rename" title="Rename Camera Preset">Rename</button>
+        <button type="button" class="btn-ptz-preset-recall" title="Recall Camera Preset">Recall</button>
+        <button type="button" class="btn-filter-trash" title="Delete Camera Preset">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="3 6 5 6 21 6"/>
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+          </svg>
+        </button>
+      </div>
+    `;
+    if (preset.hasThumbnail) {
+      const thumbImg = card.querySelector('.ptz-preset-thumb');
+      loadHwPresetThumbnail(preset, thumbImg);
+    }
+    const btnRename = card.querySelector('.btn-ptz-preset-rename');
+    btnRename.addEventListener('click', (e) => {
+      e.preventDefault();
+      openRenameHwPtzPresetModal(preset);
+    });
+    const btnRecall = card.querySelector('.btn-ptz-preset-recall');
+    btnRecall.addEventListener('click', async (e) => {
+      e.preventDefault();
+      await recallHwPtzPreset(preset);
+    });
+    const btnDelete = card.querySelector('.btn-filter-trash');
+    btnDelete.addEventListener('click', async (e) => {
+      e.preventDefault();
+      await deleteHwPtzPreset(preset);
+    });
+    el.ptzPresetsListContainer.appendChild(card);
+  });
+
+  if (hasHidden) {
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'btn-preset-pill';
+    toggleBtn.style.width = '100%';
+    toggleBtn.style.marginTop = '4px';
+    toggleBtn.textContent = obsPtzState.showAllPresets
+      ? 'Show fewer presets'
+      : `Show all ${presets.length} presets`;
+    toggleBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      obsPtzState.showAllPresets = !obsPtzState.showAllPresets;
+      renderHwPtzPresetsList();
+    });
+    el.ptzPresetsListContainer.appendChild(toggleBtn);
   }
 }
 
@@ -7079,63 +7261,39 @@ async function loadHwPtzPresetsList() {
       ['ptz_preset_get_list', 'ptz_get_presets', 'get_presets'],
       buildHwDevicePayload(obsPtzState.activeDeviceId)
     );
-    const rawArr = Array.isArray(data) ? data : data.presets || data.list || [];
-    const zeroBased = rawArr.length > 0
-      ? rawArr.some((r) => r && typeof r === 'object' && (r.id === 0 || r.preset_id === 0 || r.presetId === 0 || r.index === 0))
-      : obsPtzState.isZeroBasedPresets;
-    obsPtzState.isZeroBasedPresets = zeroBased;
-    const presets = rawArr.map((p, idx) => normalizeHwPreset(p, idx, zeroBased)).filter(Boolean);
-    obsPtzState.presets = presets;
+    const ret = data?.return && typeof data.return === 'object' ? data.return : data;
+    obsPtzState.presetStores = ret?.stores && typeof ret.stores === 'object' ? ret.stores : null;
 
-    if (presets.length === 0) {
-      el.ptzPresetsListContainer.innerHTML = `
-        <div style="font-size: 11.5px; color: var(--obs-text-gray); padding: 10px 0; text-align: center;">
-          No camera presets found yet. Move the camera and click "Save Preset".
-        </div>
-      `;
-      return;
+    let rawArr = [];
+    if (Array.isArray(ret?.order) && ret.order.length > 0) {
+      const map = ret.presets && typeof ret.presets === 'object' ? ret.presets : {};
+      rawArr = ret.order.map((entry) => {
+        const entryId = typeof entry === 'object' && entry !== null ? entry.id : entry;
+        const meta = map[entryId];
+        if (meta && typeof meta === 'object') {
+          return { ...entry, ...meta, id: meta.id ?? entryId };
+        }
+        return entry;
+      });
+    } else if (ret?.presets && typeof ret.presets === 'object' && !Array.isArray(ret.presets)) {
+      rawArr = Object.entries(ret.presets).map(([key, val]) =>
+        val && typeof val === 'object' ? { ...val, id: val.id ?? key } : { id: key, name: String(val) }
+      );
+    } else if (Array.isArray(ret)) {
+      rawArr = ret;
+    } else {
+      rawArr = ret?.presets || ret?.list || [];
     }
 
-    el.ptzPresetsListContainer.innerHTML = '';
-    presets.forEach((preset) => {
-      const card = document.createElement('div');
-      card.className = 'ptz-preset-item-card';
-      card.innerHTML = `
-        <div class="ptz-preset-info-left">
-          <img class="ptz-preset-thumb" alt="" style="display: none;" />
-          <span class="filter-kind-pill" style="font-size: 10px;">#${escapeHtml(String(preset.slot))}</span>
-          <span class="ptz-preset-name">${escapeHtml(preset.name)}</span>
-        </div>
-        <div class="ptz-preset-actions-right">
-          <button type="button" class="btn-ptz-preset-rename" title="Rename Camera Preset">Rename</button>
-          <button type="button" class="btn-ptz-preset-recall" title="Recall Camera Preset">Recall</button>
-          <button type="button" class="btn-filter-trash" title="Delete Camera Preset">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polyline points="3 6 5 6 21 6"/>
-              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-            </svg>
-          </button>
-        </div>
-      `;
-      const thumbImg = card.querySelector('.ptz-preset-thumb');
-      loadHwPresetThumbnail(preset, thumbImg);
-      const btnRename = card.querySelector('.btn-ptz-preset-rename');
-      btnRename.addEventListener('click', (e) => {
-        e.preventDefault();
-        openRenameHwPtzPresetModal(preset);
-      });
-      const btnRecall = card.querySelector('.btn-ptz-preset-recall');
-      btnRecall.addEventListener('click', async (e) => {
-        e.preventDefault();
-        await recallHwPtzPreset(preset);
-      });
-      const btnDelete = card.querySelector('.btn-filter-trash');
-      btnDelete.addEventListener('click', async (e) => {
-        e.preventDefault();
-        await deleteHwPtzPreset(preset);
-      });
-      el.ptzPresetsListContainer.appendChild(card);
-    });
+    const usesNamespacedIds = rawArr.some((r) => typeof (r?.id ?? r) === 'string' && String(r?.id ?? r).includes(':'));
+    const zeroBased = usesNamespacedIds
+      ? false
+      : rawArr.length > 0
+        ? rawArr.some((r) => r && typeof r === 'object' && (r.id === 0 || r.preset_id === 0 || r.presetId === 0 || r.index === 0))
+        : obsPtzState.isZeroBasedPresets;
+    obsPtzState.isZeroBasedPresets = zeroBased;
+    obsPtzState.presets = rawArr.map((p, idx) => normalizeHwPreset(p, idx, zeroBased)).filter(Boolean);
+    renderHwPtzPresetsList();
   } catch (err) {
     console.warn('[obs-ptz Presets Failed]', err?.message || err);
     el.ptzPresetsListContainer.innerHTML = `
@@ -7153,7 +7311,7 @@ async function recallHwPtzPreset(preset) {
     await callObsPtzVendorFallback(
       'recallReqName',
       ['ptz_preset_recall', 'preset_recall'],
-      buildHwDevicePayload(obsPtzState.activeDeviceId, { preset: preset.id, preset_id: preset.id, id: preset.id })
+      buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id, preset: preset.id })
     );
     showPtzBanner(`✓ Recalled preset "${preset.name}"`, false);
     setTimeout(() => stopHwPreviewPolling(true), 1600);
@@ -7167,16 +7325,21 @@ async function saveHwPtzPreset(slot, name) {
   if (!obsPtzState.available || !obsPtzState.activeDeviceId) return;
   const cleanName = String(name || '').trim();
   const slotNum = Math.max(1, parseInt(slot, 10) || 1);
-  const existing = (obsPtzState.presets || []).find((p) => p.slot === slotNum);
-  const presetId = existing ? existing.id : (obsPtzState.isZeroBasedPresets ? slotNum - 1 : slotNum);
+  const existing = (obsPtzState.presets || []).find((p) => p.slot === slotNum && p.store === 'camera')
+    || (obsPtzState.presets || []).find((p) => p.slot === slotNum);
+  const usesCameraPrefix = (obsPtzState.presets || []).some((p) => String(p.id).startsWith('camera:'));
+  const presetId = existing
+    ? existing.id
+    : usesCameraPrefix
+      ? `camera:${slotNum}`
+      : (obsPtzState.isZeroBasedPresets ? slotNum - 1 : slotNum);
   try {
     await callObsPtzVendorFallback(
       'saveReqName',
       ['ptz_preset_save', 'ptz_preset_set', 'preset_save'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
-        preset: presetId,
-        preset_id: presetId,
         id: presetId,
+        preset: presetId,
         name: cleanName || `Preset ${slotNum}`,
       })
     );
@@ -7198,9 +7361,8 @@ async function renameHwPtzPreset(preset, name) {
       'renameReqName',
       ['ptz_preset_rename', 'preset_rename'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
-        preset: preset.id,
-        preset_id: preset.id,
         id: preset.id,
+        preset: preset.id,
         name: cleanName,
       })
     );
@@ -7219,9 +7381,8 @@ async function deleteHwPtzPreset(preset) {
       'deleteReqName',
       ['ptz_preset_clear', 'ptz_preset_delete', 'ptz_preset_remove', 'preset_delete'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
-        preset: preset.id,
-        preset_id: preset.id,
         id: preset.id,
+        preset: preset.id,
       })
     );
     delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${preset.id}`];
@@ -7321,7 +7482,8 @@ function syncPtzModeUi() {
     el.btnPtzZoomReset.title = hw ? 'Send Camera Home' : 'Reset Zoom to 1.0x (Wide)';
   }
   if (el.btnPtzAutofocus) {
-    el.btnPtzAutofocus.style.display = hw ? 'inline-flex' : 'none';
+    const afSupported = !obsPtzState.features || obsPtzState.features.autofocus !== false;
+    el.btnPtzAutofocus.style.display = hw && afSupported ? 'inline-flex' : 'none';
   }
   if (el.btnPtzPanCenter) {
     el.btnPtzPanCenter.textContent = hw ? 'Home' : 'Center';
@@ -8476,9 +8638,14 @@ function openSavePtzPresetModal() {
   if (submitBtn) submitBtn.textContent = hw ? 'Save Preset' : 'Save Filter';
 
   if (hw && el.inputPtzPresetSlot) {
-    const usedSlots = new Set((obsPtzState.presets || []).map((p) => Number(p.slot)));
+    const occupiedSlots = new Set(
+      (obsPtzState.presets || [])
+        .filter((p) => p.store === 'local' || p.hasThumbnail || !/^Preset \d+$/i.test(String(p.name || '').trim()))
+        .map((p) => Number(p.slot))
+    );
     let nextSlot = 1;
-    while (usedSlots.has(nextSlot) && nextSlot < 255) nextSlot += 1;
+    while (occupiedSlots.has(nextSlot) && nextSlot < 16) nextSlot += 1;
+    if (occupiedSlots.has(nextSlot)) nextSlot = 1;
     el.inputPtzPresetSlot.value = String(nextSlot);
     if (el.inputPtzPresetName) el.inputPtzPresetName.value = `Preset ${nextSlot}`;
   } else if (el.inputPtzPresetName) {
