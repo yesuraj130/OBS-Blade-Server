@@ -6402,6 +6402,7 @@ const obsPtzState = {
   stopGeneration: 0,
   isZoomSliderDragging: false,
   wheelStopTimer: null,
+  pinchStopTimer: null,
   previewPollTimer: null,
   previewSettleTimer: null,
   isPreviewPolling: false,
@@ -6417,6 +6418,10 @@ function resetObsPtzState(stopTimers = true) {
     if (obsPtzState.wheelStopTimer) {
       clearTimeout(obsPtzState.wheelStopTimer);
       obsPtzState.wheelStopTimer = null;
+    }
+    if (obsPtzState.pinchStopTimer) {
+      clearTimeout(obsPtzState.pinchStopTimer);
+      obsPtzState.pinchStopTimer = null;
     }
     stopHwPreviewPolling(false);
   }
@@ -6948,6 +6953,10 @@ async function stopHwPtzMovement() {
     clearTimeout(obsPtzState.wheelStopTimer);
     obsPtzState.wheelStopTimer = null;
   }
+  if (obsPtzState.pinchStopTimer) {
+    clearTimeout(obsPtzState.pinchStopTimer);
+    obsPtzState.pinchStopTimer = null;
+  }
   obsPtzState.lastWheelZoomDir = 0;
   hideHwDragIndicator();
   stopHwPreviewPolling(true);
@@ -7139,7 +7148,7 @@ async function loadHwPresetThumbnail(preset, imgEl) {
     const data = await callObsPtzVendorFallback(
       'thumbReqName',
       ['ptz_preset_get_thumbnail', 'preset_get_thumbnail'],
-      buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id, preset: preset.id })
+      buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id })
     );
     const imgData = data?.imageData || data?.thumbnail || data?.image || (typeof data === 'string' ? data : '');
     if (imgData && typeof imgData === 'string') {
@@ -7311,7 +7320,7 @@ async function recallHwPtzPreset(preset) {
     await callObsPtzVendorFallback(
       'recallReqName',
       ['ptz_preset_recall', 'preset_recall'],
-      buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id, preset: preset.id })
+      buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id })
     );
     showPtzBanner(`✓ Recalled preset "${preset.name}"`, false);
     setTimeout(() => stopHwPreviewPolling(true), 1600);
@@ -7339,7 +7348,6 @@ async function saveHwPtzPreset(slot, name) {
       ['ptz_preset_save', 'ptz_preset_set', 'preset_save'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
         id: presetId,
-        preset: presetId,
         name: cleanName || `Preset ${slotNum}`,
       })
     );
@@ -7362,7 +7370,6 @@ async function renameHwPtzPreset(preset, name) {
       ['ptz_preset_rename', 'preset_rename'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
         id: preset.id,
-        preset: preset.id,
         name: cleanName,
       })
     );
@@ -7382,7 +7389,6 @@ async function deleteHwPtzPreset(preset) {
       ['ptz_preset_clear', 'ptz_preset_delete', 'ptz_preset_remove', 'preset_delete'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
         id: preset.id,
-        preset: preset.id,
       })
     );
     delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${preset.id}`];
@@ -8674,7 +8680,7 @@ function setupPtzGestureHandlers() {
 
   el.ptzGestureViewport.addEventListener('pointerdown', (e) => {
     if (!activePtzSession) return;
-    el.ptzGestureViewport.setPointerCapture(e.pointerId);
+    try { el.ptzGestureViewport.setPointerCapture(e.pointerId); } catch (_) {}
     activePtzPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePtzPointers.size === 2) {
@@ -8709,19 +8715,24 @@ function setupPtzGestureHandlers() {
       const speedMult = getHwPtzSpeedMultiplier();
 
       if (activePtzPointers.size === 2) {
-        // 2-Finger Pinch to Zoom (incremental delta so reversing direction reverses zoom immediately)
+        // 2-Finger Pinch to Zoom (motor-friendly speed floor + idle stop timer so small frames don't cancel zoom)
         const pts = Array.from(activePtzPointers.values());
         const currentDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
         const prevDist = obsPtzState.lastPinchDistance || initialPinchDistance;
         if (prevDist > 10) {
           const delta = currentDist - prevDist;
-          const deltaRatio = delta / prevDist;
-          if (Math.abs(deltaRatio) > 0.015) {
-            const zVel = Math.max(-1, Math.min(1, deltaRatio * 8.0)) * speedMult;
-            sendHwPtzVelocity(0, 0, zVel);
+          if (Math.abs(delta) >= 5) {
+            const zDir = delta > 0 ? 1 : -1;
+            const zMag = Math.min(1.0, Math.max(0.35, Math.abs(delta) / 28)) * speedMult;
+            sendHwPtzVelocity(0, 0, zDir * zMag);
             obsPtzState.lastPinchDistance = currentDist;
-          } else if (Math.abs(delta) < 1.5) {
-            sendHwPtzVelocity(0, 0, 0);
+            if (obsPtzState.pinchStopTimer) clearTimeout(obsPtzState.pinchStopTimer);
+            obsPtzState.pinchStopTimer = setTimeout(() => {
+              obsPtzState.pinchStopTimer = null;
+              if (isHwPtzMode() && obsPtzState.pinchActive) {
+                sendHwPtzVelocity(0, 0, 0);
+              }
+            }, 220);
           }
         } else {
           obsPtzState.lastPinchDistance = currentDist;
