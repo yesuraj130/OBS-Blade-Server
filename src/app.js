@@ -377,6 +377,7 @@ const el = {
   groupPtzPresetSlot: document.getElementById('group-ptz-preset-slot'),
   inputPtzPresetSlot: document.getElementById('input-ptz-preset-slot'),
   ptzSavePresetHelp: document.getElementById('ptz-save-preset-help'),
+  btnPtzAutofocus: document.getElementById('btn-ptz-autofocus'),
 
   // Live Stream / Recording Confirmation Modal
   modalConfirmLiveAction: document.getElementById('modal-confirm-live-action'),
@@ -1178,6 +1179,7 @@ function setupObsEvents() {
   });
 
   state.obs.on('ConnectionClosed', (err) => {
+    resetObsPtzState(true);
     if (state.obsStatus === 'connected') {
       const reason = err?.message || obsLastError || 'Connection closed';
       setObsStatus('disconnected', reason);
@@ -2743,7 +2745,7 @@ function setupEventListeners() {
   if (el.selectPtzHwDevice) {
     el.selectPtzHwDevice.addEventListener('change', async () => {
       if (!activePtzSession) return;
-      await selectObsPtzDevice(el.selectPtzHwDevice.value);
+      await selectObsPtzDevice(el.selectPtzHwDevice.value, true);
     });
   }
 
@@ -2792,7 +2794,27 @@ function setupEventListeners() {
     });
   }
 
+  if (el.btnPtzAutofocus) {
+    el.btnPtzAutofocus.addEventListener('click', async (e) => {
+      e.preventDefault();
+      if (isHwPtzMode()) {
+        await triggerHwPtzAutoFocus();
+      }
+    });
+  }
+
   if (el.sliderPtzZoom) {
+    const startZoomDrag = () => {
+      obsPtzState.isZoomSliderDragging = true;
+    };
+    const endZoomDrag = () => {
+      obsPtzState.isZoomSliderDragging = false;
+    };
+    el.sliderPtzZoom.addEventListener('pointerdown', startZoomDrag);
+    el.sliderPtzZoom.addEventListener('mousedown', startZoomDrag);
+    el.sliderPtzZoom.addEventListener('pointerup', endZoomDrag);
+    el.sliderPtzZoom.addEventListener('pointercancel', endZoomDrag);
+    el.sliderPtzZoom.addEventListener('blur', endZoomDrag);
     el.sliderPtzZoom.addEventListener('input', () => {
       if (!activePtzSession) return;
       if (isHwPtzMode()) {
@@ -2805,6 +2827,7 @@ function setupEventListeners() {
       queuePtzUpdate(false);
     });
     el.sliderPtzZoom.addEventListener('change', async () => {
+      endZoomDrag();
       if (!activePtzSession) return;
       if (isHwPtzMode()) {
         const val = Math.max(0, Math.min(1, parseFloat(el.sliderPtzZoom.value) || 0));
@@ -6302,6 +6325,29 @@ let isJoystickDragging = false;
 
 // --- obs-ptz (v1.0.0-beta5) Hardware / ONVIF PTZ Adapter ---
 const OBS_PTZ_VENDOR_CANDIDATES = ['ca.secretlab.obs-ptz', 'obs-ptz', 'ptz-controls'];
+const OBS_PTZ_SOURCE_MAP_KEY = 'obs_blade_ptz_hw_map_v1';
+const OBS_PTZ_MOVE_THROTTLE_MS = 120;
+const OBS_PTZ_PREVIEW_POLL_MS = 450;
+
+function loadHwSourceDeviceMap() {
+  try {
+    const raw = localStorage.getItem(OBS_PTZ_SOURCE_MAP_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveHwSourceDeviceMap(sourceName, deviceId) {
+  if (!sourceName || !deviceId) return;
+  obsPtzState.sourceDeviceMap[sourceName] = String(deviceId);
+  try {
+    localStorage.setItem(OBS_PTZ_SOURCE_MAP_KEY, JSON.stringify(obsPtzState.sourceDeviceMap));
+  } catch (_) {}
+}
+
 const obsPtzState = {
   vendorName: null,
   available: false,
@@ -6310,27 +6356,99 @@ const obsPtzState = {
   position: { pan: 0, tilt: 0, zoom: 0 },
   connected: false,
   presets: [],
+  isZeroBasedPresets: true,
   listReqName: null,
   moveReqName: null,
   stopReqName: null,
   homeReqName: null,
+  focusReqName: null,
   stateReqName: null,
   presetsReqName: null,
   recallReqName: null,
   saveReqName: null,
   renameReqName: null,
+  deleteReqName: null,
+  thumbReqName: null,
+  thumbsUnsupported: false,
+  presetThumbs: {},
   renamingPreset: null,
   absReqName: null,
+  lastDiscoveryError: '',
   lastMoveSentAt: 0,
   lastMoveKey: '',
+  isMoveInFlight: false,
+  pendingMove: null,
+  stopGeneration: 0,
+  isZoomSliderDragging: false,
   wheelStopTimer: null,
   previewPollTimer: null,
   previewSettleTimer: null,
   isPreviewPolling: false,
   dragAnchor: null,
   pinchActive: false,
+  lastPinchDistance: 0,
   lastWheelZoomDir: 0,
+  sourceDeviceMap: loadHwSourceDeviceMap(),
 };
+
+function resetObsPtzState(stopTimers = true) {
+  if (stopTimers) {
+    if (obsPtzState.wheelStopTimer) {
+      clearTimeout(obsPtzState.wheelStopTimer);
+      obsPtzState.wheelStopTimer = null;
+    }
+    stopHwPreviewPolling(false);
+  }
+  obsPtzState.vendorName = null;
+  obsPtzState.available = false;
+  obsPtzState.devices = [];
+  obsPtzState.activeDeviceId = '';
+  obsPtzState.position = { pan: 0, tilt: 0, zoom: 0 };
+  obsPtzState.connected = false;
+  obsPtzState.presets = [];
+  obsPtzState.isZeroBasedPresets = true;
+  obsPtzState.listReqName = null;
+  obsPtzState.moveReqName = null;
+  obsPtzState.stopReqName = null;
+  obsPtzState.homeReqName = null;
+  obsPtzState.focusReqName = null;
+  obsPtzState.stateReqName = null;
+  obsPtzState.presetsReqName = null;
+  obsPtzState.recallReqName = null;
+  obsPtzState.saveReqName = null;
+  obsPtzState.renameReqName = null;
+  obsPtzState.deleteReqName = null;
+  obsPtzState.thumbReqName = null;
+  obsPtzState.thumbsUnsupported = false;
+  obsPtzState.presetThumbs = {};
+  obsPtzState.renamingPreset = null;
+  obsPtzState.absReqName = null;
+  obsPtzState.lastDiscoveryError = '';
+  obsPtzState.lastMoveSentAt = 0;
+  obsPtzState.lastMoveKey = '';
+  obsPtzState.isMoveInFlight = false;
+  obsPtzState.pendingMove = null;
+  obsPtzState.stopGeneration += 1;
+  obsPtzState.isZoomSliderDragging = false;
+  obsPtzState.dragAnchor = null;
+  obsPtzState.pinchActive = false;
+  obsPtzState.lastPinchDistance = 0;
+  obsPtzState.lastWheelZoomDir = 0;
+}
+
+if (typeof window !== 'undefined' && !window.__obsPtzSafetyBound) {
+  window.__obsPtzSafetyBound = true;
+  const safetyStop = () => {
+    if (isHwPtzMode()) {
+      stopHwPtzMovement();
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) safetyStop();
+  });
+  window.addEventListener('pagehide', safetyStop);
+  window.addEventListener('blur', safetyStop);
+}
 
 function isHwPtzMode() {
   return !!(activePtzSession && activePtzSession.mode === 'hardware');
@@ -6426,6 +6544,89 @@ function extractDeviceArrayFromResponse(data) {
   return [];
 }
 
+function extractHostFromUrlOrText(value) {
+  const s = String(value || '').trim();
+  if (!s) return '';
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+      return new URL(s).hostname.toLowerCase();
+    }
+  } catch (_) {}
+  const m = s.match(/(?:^|@|\/\/)([0-9]{1,3}(?:\.[0-9]{1,3}){3})(?::\d+|\/|$)/);
+  if (m) return m[1].toLowerCase();
+  const hostPort = s.match(/^([a-z0-9.-]+)(?::\d+)?$/i);
+  return hostPort ? hostPort[1].toLowerCase() : '';
+}
+
+async function getObsSourceRtspHost(sourceName) {
+  if (!sourceName || state.obsStatus !== 'connected' || !state.obs?.identified) return '';
+  try {
+    const settingsRes = await state.obs.call('GetInputSettings', { inputName: sourceName });
+    const { rtspUrl } = extractMediaTargetFromObsSettings(settingsRes?.inputSettings);
+    return rtspUrl ? extractHostFromUrlOrText(rtspUrl) : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function getHwDeviceHost(dev) {
+  const raw = dev?.raw;
+  if (!raw || typeof raw !== 'object') return '';
+  const nested = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
+  const candidates = [
+    raw.host,
+    raw.address,
+    raw.ip,
+    raw.url,
+    raw.uri,
+    raw.rtsp_url,
+    nested.host,
+    nested.address,
+    nested.ip,
+    nested.url,
+    nested.uri,
+  ];
+  for (const c of candidates) {
+    const host = extractHostFromUrlOrText(c);
+    if (host) return host;
+  }
+  return '';
+}
+
+function findMatchingHwDeviceId(sourceName, rtspHost = '', allowFirstFallback = false) {
+  const list = obsPtzState.devices;
+  if (!list.length) return '';
+
+  // 1. Saved manual mapping from localStorage
+  const savedId = sourceName ? obsPtzState.sourceDeviceMap[sourceName] : '';
+  if (savedId && list.some((d) => d.id === String(savedId))) {
+    return String(savedId);
+  }
+
+  // 2. Exact case-insensitive name match
+  const srcLower = String(sourceName || '').trim().toLowerCase();
+  const exact = srcLower ? list.find((d) => d.name.trim().toLowerCase() === srcLower) : null;
+  if (exact) return exact.id;
+
+  // 3. RTSP host IP match
+  const hostLower = String(rtspHost || '').trim().toLowerCase();
+  if (hostLower) {
+    const byHost = list.find((d) => {
+      const devHost = getHwDeviceHost(d);
+      return devHost && devHost === hostLower;
+    });
+    if (byHost) return byHost.id;
+  }
+
+  // 4. Partial name match
+  const partial = srcLower
+    ? list.find((d) => d.name.toLowerCase().includes(srcLower) || srcLower.includes(d.name.toLowerCase()))
+    : null;
+  if (partial) return partial.id;
+
+  return allowFirstFallback ? list[0].id : '';
+}
+
 function buildHwDevicePayload(deviceId, extra = {}) {
   const dev = obsPtzState.devices.find((d) => d.id === String(deviceId));
   const raw = dev?.raw || {};
@@ -6444,6 +6645,7 @@ async function discoverObsPtzDevices() {
   if (state.obsStatus !== 'connected' || !state.obs?.identified) {
     obsPtzState.available = false;
     obsPtzState.devices = [];
+    obsPtzState.lastDiscoveryError = '';
     return [];
   }
 
@@ -6451,6 +6653,8 @@ async function discoverObsPtzDevices() {
     ? [obsPtzState.listReqName]
     : ['ptz_get_devices', 'ptz_device_list', 'get_devices', 'ptz_list_devices'];
   const vendors = obsPtzState.vendorName ? [obsPtzState.vendorName] : OBS_PTZ_VENDOR_CANDIDATES;
+  let foundVendorWithUnknownReq = null;
+  let lastErrMsg = '';
 
   for (const vendor of vendors) {
     for (const reqName of listCandidates) {
@@ -6463,19 +6667,23 @@ async function discoverObsPtzDevices() {
         obsPtzState.vendorName = vendor;
         obsPtzState.listReqName = reqName;
         obsPtzState.available = true;
+        obsPtzState.lastDiscoveryError = '';
         const list = extractDeviceArrayFromResponse(res?.responseData || res)
           .map(normalizeObsPtzDevice)
           .filter(Boolean);
         obsPtzState.devices = list;
         return list;
       } catch (err) {
-        const msg = String(err?.message || '').toLowerCase();
+        const msg = String(err?.message || '');
+        const msgLower = msg.toLowerCase();
+        lastErrMsg = msg;
         // Vendor exists even if this specific list request name wasn't found
-        if (msg.includes('request') && (msg.includes('not found') || msg.includes('unknown'))) {
+        if (msgLower.includes('request') && (msgLower.includes('not found') || msgLower.includes('unknown'))) {
           obsPtzState.vendorName = vendor;
+          foundVendorWithUnknownReq = vendor;
           continue;
         }
-        if (msg.includes('vendor')) {
+        if (msgLower.includes('vendor')) {
           break;
         }
       }
@@ -6484,11 +6692,18 @@ async function discoverObsPtzDevices() {
 
   obsPtzState.available = false;
   obsPtzState.devices = [];
+  if (foundVendorWithUnknownReq) {
+    obsPtzState.lastDiscoveryError = `Found obs-ptz vendor "${foundVendorWithUnknownReq}", but no supported device list request responded (${lastErrMsg || 'unknown request'}).`;
+    console.warn('[obs-ptz Discovery]', obsPtzState.lastDiscoveryError);
+  } else {
+    obsPtzState.lastDiscoveryError = lastErrMsg || '';
+  }
   return [];
 }
 
-function populateHwDeviceSelector(preferredSourceName) {
+function populateHwDeviceSelector(preferredSourceName, opts = {}) {
   if (!el.selectPtzHwDevice) return '';
+  const { preserveSelection = false, rtspHost = '' } = opts || {};
   el.selectPtzHwDevice.innerHTML = '';
   const list = obsPtzState.devices;
   if (!list.length) {
@@ -6496,14 +6711,16 @@ function populateHwDeviceSelector(preferredSourceName) {
     opt.value = '';
     opt.textContent = 'No obs-ptz cameras';
     el.selectPtzHwDevice.appendChild(opt);
+    obsPtzState.activeDeviceId = '';
     return '';
   }
 
-  let matchedId = list[0].id;
-  const srcLower = String(preferredSourceName || '').trim().toLowerCase();
-  const exact = list.find((d) => d.name.trim().toLowerCase() === srcLower);
-  const partial = exact || list.find((d) => srcLower && (d.name.toLowerCase().includes(srcLower) || srcLower.includes(d.name.toLowerCase())));
-  if (partial) matchedId = partial.id;
+  let matchedId = '';
+  if (preserveSelection && obsPtzState.activeDeviceId && list.some((d) => d.id === obsPtzState.activeDeviceId)) {
+    matchedId = obsPtzState.activeDeviceId;
+  } else {
+    matchedId = findMatchingHwDeviceId(preferredSourceName, rtspHost, true);
+  }
 
   list.forEach((dev) => {
     const opt = document.createElement('option');
@@ -6539,7 +6756,7 @@ function updateHwPositionReadout() {
   if (el.ptzZoomLevelText) {
     el.ptzZoomLevelText.textContent = `Z ${Number(zoom || 0).toFixed(3)}`;
   }
-  if (el.sliderPtzZoom) {
+  if (el.sliderPtzZoom && !obsPtzState.isZoomSliderDragging) {
     el.sliderPtzZoom.min = '0';
     el.sliderPtzZoom.max = '1';
     el.sliderPtzZoom.step = '0.01';
@@ -6566,11 +6783,11 @@ function startHwPreviewPolling() {
     if (obsPtzState.isPreviewPolling) return;
     obsPtzState.isPreviewPolling = true;
     try {
-      await fetchPtzPreviewFrame(src, true);
+      await fetchPtzPreviewFrame(src, true, { width: 640, skipCache: true });
     } finally {
       obsPtzState.isPreviewPolling = false;
     }
-  }, 320);
+  }, OBS_PTZ_PREVIEW_POLL_MS);
 }
 
 function stopHwPreviewPolling(withSettleFrame = true) {
@@ -6586,15 +6803,59 @@ function stopHwPreviewPolling(withSettleFrame = true) {
     const src = activePtzSession.sourceName;
     obsPtzState.previewSettleTimer = setTimeout(() => {
       if (isHwPtzMode() && activePtzSession?.sourceName === src) {
-        fetchPtzPreviewFrame(src, true);
+        fetchPtzPreviewFrame(src, true, { width: 1280, skipCache: false });
         fetchHwPtzState();
       }
     }, 450);
   }
 }
 
-async function sendHwPtzVelocity(pan, tilt, zoom, force = false) {
-  if (!obsPtzState.available || !obsPtzState.activeDeviceId) return;
+async function flushHwPtzMoves() {
+  if (obsPtzState.isMoveInFlight) return;
+  obsPtzState.isMoveInFlight = true;
+  try {
+    while (obsPtzState.pendingMove) {
+      const cmd = obsPtzState.pendingMove;
+      obsPtzState.pendingMove = null;
+      if (!obsPtzState.available || !obsPtzState.activeDeviceId) break;
+      if (!cmd.isStop && cmd.gen !== obsPtzState.stopGeneration) continue;
+
+      obsPtzState.lastMoveKey = cmd.key;
+      obsPtzState.lastMoveSentAt = Date.now();
+      try {
+        const payload = buildHwDevicePayload(obsPtzState.activeDeviceId, {
+          pan: cmd.pan,
+          tilt: cmd.tilt,
+          zoom: cmd.zoom,
+        });
+        await callObsPtzVendorFallback('moveReqName', ['ptz_move', 'ptz_pantilt'], payload);
+      } catch (err) {
+        if (cmd.isStop) {
+          if (obsPtzState.stopReqName) {
+            await callObsPtzVendor(obsPtzState.stopReqName, buildHwDevicePayload(obsPtzState.activeDeviceId)).catch(() => null);
+          } else {
+            try {
+              await callObsPtzVendorFallback('stopReqName', ['ptz_stop', 'stop'], buildHwDevicePayload(obsPtzState.activeDeviceId));
+            } catch (_) {
+              console.warn('[obs-ptz Stop Failed]', err?.message || err);
+            }
+          }
+        } else {
+          console.warn('[obs-ptz Move Failed]', err?.message || err);
+          showPtzBanner(`ONVIF PTZ move failed: ${err?.message || err}`, true);
+        }
+      }
+    }
+  } finally {
+    obsPtzState.isMoveInFlight = false;
+    if (obsPtzState.pendingMove) {
+      flushHwPtzMoves();
+    }
+  }
+}
+
+function sendHwPtzVelocity(pan, tilt, zoom, force = false) {
+  if (!obsPtzState.available || !obsPtzState.activeDeviceId) return Promise.resolve();
   const p = Math.max(-1, Math.min(1, Math.round(Number(pan || 0) * 100) / 100));
   const t = Math.max(-1, Math.min(1, Math.round(Number(tilt || 0) * 100) / 100));
   const z = Math.max(-1, Math.min(1, Math.round(Number(zoom || 0) * 100) / 100));
@@ -6603,26 +6864,25 @@ async function sendHwPtzVelocity(pan, tilt, zoom, force = false) {
   const now = Date.now();
 
   if (!force && !isStop) {
-    if (key === obsPtzState.lastMoveKey && now - obsPtzState.lastMoveSentAt < 250) return;
-    if (now - obsPtzState.lastMoveSentAt < 70) return;
+    if (key === obsPtzState.lastMoveKey && now - obsPtzState.lastMoveSentAt < 250) return Promise.resolve();
+    if (now - obsPtzState.lastMoveSentAt < OBS_PTZ_MOVE_THROTTLE_MS) return Promise.resolve();
   }
 
-  obsPtzState.lastMoveKey = key;
-  obsPtzState.lastMoveSentAt = now;
-
-  if (!isStop) {
+  if (isStop) {
+    obsPtzState.stopGeneration += 1;
+  } else {
     startHwPreviewPolling();
   }
 
-  try {
-    const payload = buildHwDevicePayload(obsPtzState.activeDeviceId, { pan: p, tilt: t, zoom: z });
-    await callObsPtzVendorFallback('moveReqName', ['ptz_move', 'ptz_pantilt'], payload);
-  } catch (err) {
-    console.warn('[obs-ptz Move Failed]', err?.message || err);
-    if (!isStop) {
-      showPtzBanner(`ONVIF PTZ move failed: ${err?.message || err}`, true);
-    }
-  }
+  obsPtzState.pendingMove = {
+    pan: p,
+    tilt: t,
+    zoom: z,
+    isStop,
+    key,
+    gen: obsPtzState.stopGeneration,
+  };
+  return flushHwPtzMoves();
 }
 
 async function stopHwPtzMovement() {
@@ -6633,19 +6893,20 @@ async function stopHwPtzMovement() {
   obsPtzState.lastWheelZoomDir = 0;
   hideHwDragIndicator();
   stopHwPreviewPolling(true);
-  if (!obsPtzState.available || !obsPtzState.activeDeviceId) return;
-  obsPtzState.lastMoveKey = '0,0,0';
-  obsPtzState.lastMoveSentAt = Date.now();
-  try {
-    const payload = buildHwDevicePayload(obsPtzState.activeDeviceId, { pan: 0, tilt: 0, zoom: 0 });
-    await callObsPtzVendorFallback('moveReqName', ['ptz_move', 'ptz_pantilt'], payload);
-  } catch (err) {
-    if (obsPtzState.stopReqName) {
-      await callObsPtzVendor(obsPtzState.stopReqName, buildHwDevicePayload(obsPtzState.activeDeviceId)).catch(() => null);
-    } else {
-      console.warn('[obs-ptz Stop Failed]', err?.message || err);
-    }
+  if (!obsPtzState.available || !obsPtzState.activeDeviceId) {
+    obsPtzState.pendingMove = null;
+    return;
   }
+  obsPtzState.stopGeneration += 1;
+  obsPtzState.pendingMove = {
+    pan: 0,
+    tilt: 0,
+    zoom: 0,
+    isStop: true,
+    key: '0,0,0',
+    gen: obsPtzState.stopGeneration,
+  };
+  await flushHwPtzMoves();
 }
 
 async function triggerHwPtzHome() {
@@ -6658,6 +6919,20 @@ async function triggerHwPtzHome() {
   } catch (err) {
     stopHwPreviewPolling(false);
     showPtzBanner(`Home command unavailable: ${err?.message || err}`, true);
+  }
+}
+
+async function triggerHwPtzAutoFocus() {
+  if (!obsPtzState.available || !obsPtzState.activeDeviceId) return;
+  try {
+    await callObsPtzVendorFallback(
+      'focusReqName',
+      ['ptz_autofocus', 'ptz_focus_auto', 'autofocus'],
+      buildHwDevicePayload(obsPtzState.activeDeviceId)
+    );
+    showPtzBanner('✓ Auto-Focus triggered', false);
+  } catch (err) {
+    showPtzBanner(`Auto-Focus unavailable: ${err?.message || err}`, true);
   }
 }
 
@@ -6714,16 +6989,53 @@ async function fetchHwPtzState() {
   }
 }
 
-function normalizeHwPreset(raw, idx) {
+function normalizeHwPreset(raw, idx, zeroBased = false) {
   if (raw == null) return null;
-  if (typeof raw === 'string') return { id: idx, slot: idx + 1, name: raw };
-  const rawId = raw.id ?? raw.preset_id ?? raw.presetId ?? raw.index ?? idx;
-  const slotNum = Number.isFinite(Number(rawId)) ? Number(rawId) + (raw.index === 0 || raw.id === 0 ? 1 : 0) : idx + 1;
+  if (typeof raw === 'string') return { id: zeroBased ? idx : idx + 1, slot: idx + 1, name: raw };
+  const rawId = raw.id ?? raw.preset_id ?? raw.presetId ?? raw.index ?? (zeroBased ? idx : idx + 1);
+  const numericId = Number(rawId);
+  const computedSlot = Number.isFinite(numericId)
+    ? numericId + (zeroBased ? 1 : 0)
+    : idx + 1;
+  const slot = Number.isFinite(Number(raw.slot ?? raw.number))
+    ? Number(raw.slot ?? raw.number)
+    : Math.max(1, computedSlot);
   return {
     id: rawId,
-    slot: Number(raw.slot ?? raw.number ?? slotNum) || idx + 1,
-    name: String(raw.name || raw.label || `Preset ${slotNum}`),
+    slot,
+    name: String(raw.name || raw.label || `Preset ${slot}`),
   };
+}
+
+async function loadHwPresetThumbnail(preset, imgEl) {
+  if (!imgEl || !preset || obsPtzState.thumbsUnsupported || !obsPtzState.available || !obsPtzState.activeDeviceId) return;
+  const cacheKey = `${obsPtzState.activeDeviceId}:${preset.id}`;
+  if (obsPtzState.presetThumbs[cacheKey]) {
+    imgEl.src = obsPtzState.presetThumbs[cacheKey];
+    imgEl.style.display = 'block';
+    return;
+  }
+  try {
+    const data = await callObsPtzVendorFallback(
+      'thumbReqName',
+      ['ptz_preset_get_thumbnail', 'preset_get_thumbnail'],
+      buildHwDevicePayload(obsPtzState.activeDeviceId, { preset: preset.id, preset_id: preset.id, id: preset.id })
+    );
+    const imgData = data?.imageData || data?.thumbnail || data?.image || (typeof data === 'string' ? data : '');
+    if (imgData && typeof imgData === 'string') {
+      const src = imgData.startsWith('data:') ? imgData : `data:image/jpeg;base64,${imgData}`;
+      obsPtzState.presetThumbs[cacheKey] = src;
+      if (imgEl.isConnected) {
+        imgEl.src = src;
+        imgEl.style.display = 'block';
+      }
+    }
+  } catch (err) {
+    const msg = String(err?.message || '').toLowerCase();
+    if (msg.includes('not found') || msg.includes('unknown') || msg.includes('no request') || err?.code === 600 || err?.code === 604) {
+      obsPtzState.thumbsUnsupported = true;
+    }
+  }
 }
 
 async function loadHwPtzPresetsList() {
@@ -6750,7 +7062,11 @@ async function loadHwPtzPresetsList() {
       buildHwDevicePayload(obsPtzState.activeDeviceId)
     );
     const rawArr = Array.isArray(data) ? data : data.presets || data.list || [];
-    const presets = rawArr.map((p, idx) => normalizeHwPreset(p, idx)).filter(Boolean);
+    const zeroBased = rawArr.length > 0
+      ? rawArr.some((r) => r && typeof r === 'object' && (r.id === 0 || r.preset_id === 0 || r.presetId === 0 || r.index === 0))
+      : obsPtzState.isZeroBasedPresets;
+    obsPtzState.isZeroBasedPresets = zeroBased;
+    const presets = rawArr.map((p, idx) => normalizeHwPreset(p, idx, zeroBased)).filter(Boolean);
     obsPtzState.presets = presets;
 
     if (presets.length === 0) {
@@ -6768,14 +7084,23 @@ async function loadHwPtzPresetsList() {
       card.className = 'ptz-preset-item-card';
       card.innerHTML = `
         <div class="ptz-preset-info-left">
+          <img class="ptz-preset-thumb" alt="" style="display: none;" />
           <span class="filter-kind-pill" style="font-size: 10px;">#${escapeHtml(String(preset.slot))}</span>
           <span class="ptz-preset-name">${escapeHtml(preset.name)}</span>
         </div>
         <div class="ptz-preset-actions-right">
           <button type="button" class="btn-ptz-preset-rename" title="Rename Camera Preset">Rename</button>
           <button type="button" class="btn-ptz-preset-recall" title="Recall Camera Preset">Recall</button>
+          <button type="button" class="btn-filter-trash" title="Delete Camera Preset">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"/>
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+            </svg>
+          </button>
         </div>
       `;
+      const thumbImg = card.querySelector('.ptz-preset-thumb');
+      loadHwPresetThumbnail(preset, thumbImg);
       const btnRename = card.querySelector('.btn-ptz-preset-rename');
       btnRename.addEventListener('click', (e) => {
         e.preventDefault();
@@ -6785,6 +7110,11 @@ async function loadHwPtzPresetsList() {
       btnRecall.addEventListener('click', async (e) => {
         e.preventDefault();
         await recallHwPtzPreset(preset);
+      });
+      const btnDelete = card.querySelector('.btn-filter-trash');
+      btnDelete.addEventListener('click', async (e) => {
+        e.preventDefault();
+        await deleteHwPtzPreset(preset);
       });
       el.ptzPresetsListContainer.appendChild(card);
     });
@@ -6819,7 +7149,8 @@ async function saveHwPtzPreset(slot, name) {
   if (!obsPtzState.available || !obsPtzState.activeDeviceId) return;
   const cleanName = String(name || '').trim();
   const slotNum = Math.max(1, parseInt(slot, 10) || 1);
-  const presetId = slotNum - 1;
+  const existing = (obsPtzState.presets || []).find((p) => p.slot === slotNum);
+  const presetId = existing ? existing.id : (obsPtzState.isZeroBasedPresets ? slotNum - 1 : slotNum);
   try {
     await callObsPtzVendorFallback(
       'saveReqName',
@@ -6831,6 +7162,7 @@ async function saveHwPtzPreset(slot, name) {
         name: cleanName || `Preset ${slotNum}`,
       })
     );
+    delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${presetId}`];
     showPtzBanner(`✓ Saved camera preset #${slotNum} "${cleanName || `Preset ${slotNum}`}"`, false);
     await loadHwPtzPresetsList();
     closeSavePtzPresetModal();
@@ -6862,6 +7194,26 @@ async function renameHwPtzPreset(preset, name) {
   }
 }
 
+async function deleteHwPtzPreset(preset) {
+  if (!obsPtzState.available || !obsPtzState.activeDeviceId || !preset) return;
+  try {
+    await callObsPtzVendorFallback(
+      'deleteReqName',
+      ['ptz_preset_clear', 'ptz_preset_delete', 'ptz_preset_remove', 'preset_delete'],
+      buildHwDevicePayload(obsPtzState.activeDeviceId, {
+        preset: preset.id,
+        preset_id: preset.id,
+        id: preset.id,
+      })
+    );
+    delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${preset.id}`];
+    showPtzBanner(`Removed camera preset #${preset.slot} "${preset.name}"`, false);
+    await loadHwPtzPresetsList();
+  } catch (err) {
+    showPtzBanner(`Error deleting camera preset: ${err?.message || err}`, true);
+  }
+}
+
 function openRenameHwPtzPresetModal(preset) {
   if (!activePtzSession || !preset) return;
   obsPtzState.renamingPreset = preset;
@@ -6888,17 +7240,20 @@ async function refreshHwPtzStateAndPresets(showNotice = false) {
   await Promise.all([
     fetchHwPtzState(),
     loadHwPtzPresetsList(),
-    activePtzSession?.sourceName ? fetchPtzPreviewFrame(activePtzSession.sourceName, true) : Promise.resolve(),
+    activePtzSession?.sourceName ? fetchPtzPreviewFrame(activePtzSession.sourceName, true, { width: 1280, skipCache: false }) : Promise.resolve(),
   ]);
   if (showNotice) {
     showPtzBanner('✓ Camera position & presets refreshed', false);
   }
 }
 
-async function selectObsPtzDevice(deviceId) {
+async function selectObsPtzDevice(deviceId, persistMapping = false) {
   if (!deviceId) return;
   await stopHwPtzMovement();
   obsPtzState.activeDeviceId = String(deviceId);
+  if (persistMapping && activePtzSession?.sourceName) {
+    saveHwSourceDeviceMap(activePtzSession.sourceName, deviceId);
+  }
   await refreshHwPtzStateAndPresets(false);
 }
 
@@ -6947,6 +7302,9 @@ function syncPtzModeUi() {
     el.btnPtzZoomReset.textContent = hw ? 'Home' : 'Wide 1x';
     el.btnPtzZoomReset.title = hw ? 'Send Camera Home' : 'Reset Zoom to 1.0x (Wide)';
   }
+  if (el.btnPtzAutofocus) {
+    el.btnPtzAutofocus.style.display = hw ? 'inline-flex' : 'none';
+  }
   if (el.btnPtzPanCenter) {
     el.btnPtzPanCenter.textContent = hw ? 'Home' : 'Center';
   }
@@ -6979,8 +7337,10 @@ async function setPtzModalMode(mode) {
   }
   activePtzSession.mode = next;
   syncPtzModeUi();
+  updatePtzViewportSize();
 
   if (next === 'hardware') {
+    activePtzSession.capturedCrop = { left: 0, right: 0, top: 0, bottom: 0 };
     if (el.ptzCropMask && el.ptzLiveImg) {
       el.ptzCropMask.style.width = '100%';
       el.ptzCropMask.style.height = '100%';
@@ -6997,7 +7357,10 @@ async function setPtzModalMode(mode) {
   } else {
     if (el.ptzLiveImg) el.ptzLiveImg.style.objectFit = '';
     updatePtzUiIndicators();
-    await loadPtzPresetsList(activePtzSession.sourceName);
+    await Promise.all([
+      fetchPtzPreviewFrame(activePtzSession.sourceName, true, { width: 1280, skipCache: false }),
+      loadPtzPresetsList(activePtzSession.sourceName),
+    ]);
   }
 }
 
@@ -7014,7 +7377,7 @@ function handleObsPtzVendorEvent(data) {
   } else if (eventType === 'ptz_device_add' || eventType === 'ptz_device_remove') {
     discoverObsPtzDevices().then(() => {
       if (activePtzSession) {
-        populateHwDeviceSelector(activePtzSession.sourceName);
+        populateHwDeviceSelector(activePtzSession.sourceName, { preserveSelection: true });
         if (el.ptzModeBar) el.ptzModeBar.style.display = obsPtzState.available ? 'flex' : 'none';
         updateHwStatusBadge();
       }
@@ -7216,8 +7579,17 @@ async function openPtzModal(sceneName, item) {
   if (el.sliderPtzZoom) el.sliderPtzZoom.value = String(activePtzSession.zoom);
 
   // Immediate placeholder until fresh OBS screenshot arrives
+  const cachedHwMatchId = obsPtzState.available && obsPtzState.devices.length
+    ? findMatchingHwDeviceId(item.sourceName, '', false)
+    : '';
+  const startInHwMode = !!cachedHwMatchId;
+  if (startInHwMode) {
+    activePtzSession.mode = 'hardware';
+    activePtzSession.capturedCrop = { left: 0, right: 0, top: 0, bottom: 0 };
+  }
+
   if (el.ptzLiveImg) {
-    if (activePtzSession.hasPtzModified) {
+    if (!startInHwMode && activePtzSession.hasPtzModified) {
       el.ptzLiveImg.removeAttribute('src');
       el.ptzLiveImg.style.display = 'none';
       if (el.ptzPreviewFallback) el.ptzPreviewFallback.style.display = 'flex';
@@ -7240,28 +7612,57 @@ async function openPtzModal(sceneName, item) {
     pushDialogBack('modal-ptz', closePtzModal);
   }
 
-  if (el.ptzModeBar) el.ptzModeBar.style.display = 'none';
-  syncPtzModeUi();
+  if (startInHwMode) {
+    populateHwDeviceSelector(item.sourceName);
+    if (el.ptzModeBar) el.ptzModeBar.style.display = 'flex';
+    syncPtzModeUi();
+    updatePtzViewportSize();
+    if (el.ptzCropMask && el.ptzLiveImg) {
+      el.ptzCropMask.style.width = '100%';
+      el.ptzCropMask.style.height = '100%';
+      el.ptzCropMask.style.left = '0px';
+      el.ptzCropMask.style.top = '0px';
+      el.ptzLiveImg.style.width = '100%';
+      el.ptzLiveImg.style.height = '100%';
+      el.ptzLiveImg.style.left = '0px';
+      el.ptzLiveImg.style.top = '0px';
+      el.ptzLiveImg.style.objectFit = 'contain';
+    }
+    updateHwPositionReadout();
+    fetchPtzPreviewFrame(item.sourceName, false, { width: 1280, skipCache: false });
+    await Promise.all([fetchHwPtzState(), loadHwPtzPresetsList()]);
+  } else {
+    if (el.ptzModeBar) el.ptzModeBar.style.display = obsPtzState.available ? 'flex' : 'none';
+    syncPtzModeUi();
+    updatePtzViewportSize();
+    updatePtzUiIndicators();
 
-  updatePtzViewportSize();
-  updatePtzUiIndicators();
+    // 1. Refresh fresh live preview frame from OBS
+    fetchPtzPreviewFrame(item.sourceName, false, { width: 1280, skipCache: false });
 
-  // 1. Refresh fresh live preview frame from OBS
-  fetchPtzPreviewFrame(item.sourceName);
+    // 2. Load existing PTZ filter presets on this source
+    await loadPtzPresetsList(item.sourceName);
+  }
 
-  // 2. Load existing PTZ filter presets on this source
-  await loadPtzPresetsList(item.sourceName);
-
-  // 3. Probe obs-ptz WebSocket API in background (non-blocking for Digital PTZ)
-  discoverObsPtzDevices().then((devices) => {
+  // 3. Probe obs-ptz WebSocket API in background (refreshes device list & RTSP match)
+  Promise.all([
+    discoverObsPtzDevices(),
+    getObsSourceRtspHost(item.sourceName),
+  ]).then(([devices, rtspHost]) => {
     if (!activePtzSession || activePtzSession.sourceName !== item.sourceName) return;
     if (obsPtzState.available) {
-      populateHwDeviceSelector(item.sourceName);
+      const matchedId = findMatchingHwDeviceId(item.sourceName, rtspHost, false);
+      populateHwDeviceSelector(item.sourceName, {
+        preserveSelection: startInHwMode,
+        rtspHost,
+      });
       if (el.ptzModeBar) el.ptzModeBar.style.display = 'flex';
       updateHwStatusBadge();
-      if (devices.some((d) => d.name.trim().toLowerCase() === item.sourceName.trim().toLowerCase())) {
+      if (!startInHwMode && matchedId && devices.some((d) => d.id === matchedId)) {
         setPtzModalMode('hardware');
       }
+    } else if (obsPtzState.lastDiscoveryError && !isHwPtzMode()) {
+      showPtzBanner(obsPtzState.lastDiscoveryError, true);
     }
   });
 }
@@ -7350,8 +7751,9 @@ function generateSyntheticPtzFrame(sourceName) {
   return 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svg)));
 }
 
-async function fetchPtzPreviewFrame(sourceName, silent = false) {
+async function fetchPtzPreviewFrame(sourceName, silent = false, opts = {}) {
   if (!el.ptzLiveImg) return;
+  const { width = 1280, skipCache = false } = opts || {};
   try {
     if (!silent && el.ptzLoadingSpinner) el.ptzLoadingSpinner.style.display = 'flex';
 
@@ -7366,7 +7768,7 @@ async function fetchPtzPreviewFrame(sourceName, silent = false) {
       const res = await state.obs.call('GetSourceScreenshot', {
         sourceName,
         imageFormat: 'jpg',
-        imageWidth: 1280,
+        imageWidth: width,
       });
       if (!activePtzSession || activePtzSession.sourceName !== sourceName) return;
 
@@ -7408,7 +7810,9 @@ async function fetchPtzPreviewFrame(sourceName, silent = false) {
         el.ptzLiveImg.src = finalDataUrl;
         el.ptzLiveImg.style.display = 'block';
         if (el.ptzPreviewFallback) el.ptzPreviewFallback.style.display = 'none';
-        thumbnailCache.set(sourceName, { dataUrl: finalDataUrl, timestamp: Date.now() });
+        if (!skipCache) {
+          thumbnailCache.set(sourceName, { dataUrl: finalDataUrl, timestamp: Date.now() });
+        }
         gotImage = true;
       }
     } catch (_) {}
@@ -7419,7 +7823,7 @@ async function fetchPtzPreviewFrame(sourceName, silent = false) {
         const sceneRes = await state.obs.call('GetSourceScreenshot', {
           sourceName: activePtzSession.sceneName,
           imageFormat: 'jpg',
-          imageWidth: 1280,
+          imageWidth: width,
         });
         if (!activePtzSession || activePtzSession.sourceName !== sourceName) return;
         if (sceneRes && sceneRes.imageData) {
@@ -8054,7 +8458,9 @@ function openSavePtzPresetModal() {
   if (submitBtn) submitBtn.textContent = hw ? 'Save Preset' : 'Save Filter';
 
   if (hw && el.inputPtzPresetSlot) {
-    const nextSlot = Math.min(255, (obsPtzState.presets?.length || 0) + 1);
+    const usedSlots = new Set((obsPtzState.presets || []).map((p) => Number(p.slot)));
+    let nextSlot = 1;
+    while (usedSlots.has(nextSlot) && nextSlot < 255) nextSlot += 1;
     el.inputPtzPresetSlot.value = String(nextSlot);
     if (el.inputPtzPresetName) el.inputPtzPresetName.value = `Preset ${nextSlot}`;
   } else if (el.inputPtzPresetName) {
@@ -8091,8 +8497,13 @@ function setupPtzGestureHandlers() {
       initialPinchDistance = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       initialPtzZoom = activePtzSession.zoom;
       if (isHwPtzMode()) {
+        const wasPanning = !!obsPtzState.dragAnchor;
         obsPtzState.pinchActive = true;
+        obsPtzState.lastPinchDistance = initialPinchDistance;
         hideHwDragIndicator();
+        if (wasPanning) {
+          stopHwPtzMovement();
+        }
       }
     } else if (activePtzPointers.size === 1 && isHwPtzMode()) {
       const rect = el.ptzGestureViewport.getBoundingClientRect();
@@ -8100,6 +8511,7 @@ function setupPtzGestureHandlers() {
       const ay = e.clientY - rect.top;
       obsPtzState.dragAnchor = { x: ax, y: ay };
       obsPtzState.pinchActive = false;
+      obsPtzState.lastPinchDistance = 0;
       showHwDragIndicator(ax, ay, ax, ay);
     }
   });
@@ -8112,17 +8524,22 @@ function setupPtzGestureHandlers() {
       const speedMult = getHwPtzSpeedMultiplier();
 
       if (activePtzPointers.size === 2) {
-        // 2-Finger Pinch to Zoom (continuous velocity mapped from pinch delta)
+        // 2-Finger Pinch to Zoom (incremental delta so reversing direction reverses zoom immediately)
         const pts = Array.from(activePtzPointers.values());
         const currentDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-        if (initialPinchDistance > 10) {
-          const deltaRatio = (currentDist - initialPinchDistance) / initialPinchDistance;
-          if (Math.abs(deltaRatio) > 0.06) {
-            const zVel = Math.max(-1, Math.min(1, deltaRatio * 2.2)) * speedMult;
+        const prevDist = obsPtzState.lastPinchDistance || initialPinchDistance;
+        if (prevDist > 10) {
+          const delta = currentDist - prevDist;
+          const deltaRatio = delta / prevDist;
+          if (Math.abs(deltaRatio) > 0.015) {
+            const zVel = Math.max(-1, Math.min(1, deltaRatio * 8.0)) * speedMult;
             sendHwPtzVelocity(0, 0, zVel);
-          } else {
+            obsPtzState.lastPinchDistance = currentDist;
+          } else if (Math.abs(delta) < 1.5) {
             sendHwPtzVelocity(0, 0, 0);
           }
+        } else {
+          obsPtzState.lastPinchDistance = currentDist;
         }
       } else if (activePtzPointers.size === 1 && obsPtzState.dragAnchor) {
         // 1-Finger Drag to Pan/Tilt (velocity proportional to slide distance from anchor)
@@ -8203,10 +8620,21 @@ function setupPtzGestureHandlers() {
     if (isHwPtzMode()) {
       if (activePtzPointers.size === 0) {
         obsPtzState.pinchActive = false;
+        obsPtzState.lastPinchDistance = 0;
         stopHwPtzMovement();
       } else if (activePtzPointers.size === 1 && obsPtzState.pinchActive) {
         obsPtzState.pinchActive = false;
+        obsPtzState.lastPinchDistance = 0;
         stopHwPtzMovement();
+        // Re-anchor drag to the remaining finger so panning continues seamlessly
+        const remaining = Array.from(activePtzPointers.values())[0];
+        if (remaining && el.ptzGestureViewport) {
+          const rect = el.ptzGestureViewport.getBoundingClientRect();
+          const ax = remaining.x - rect.left;
+          const ay = remaining.y - rect.top;
+          obsPtzState.dragAnchor = { x: ax, y: ay };
+          showHwDragIndicator(ax, ay, ax, ay);
+        }
       }
       return;
     }
@@ -8219,7 +8647,7 @@ function setupPtzGestureHandlers() {
   el.ptzGestureViewport.addEventListener('pointercancel', onPointerEnd);
   el.ptzGestureViewport.addEventListener('lostpointercapture', onPointerEnd);
 
-  // Mouse wheel zoom (up to max 20x in Digital mode, short pulse zoom in ONVIF mode)
+  // Mouse wheel zoom (up to max 20x in Digital mode, throttled pulse zoom in ONVIF mode)
   el.ptzGestureViewport.addEventListener(
     'wheel',
     (e) => {
@@ -8229,7 +8657,7 @@ function setupPtzGestureHandlers() {
         const dir = e.deltaY > 0 ? -1 : 1;
         const speed = getHwPtzSpeedMultiplier() * 0.85;
         obsPtzState.lastWheelZoomDir = dir;
-        sendHwPtzVelocity(0, 0, dir * speed, true);
+        sendHwPtzVelocity(0, 0, dir * speed);
         if (obsPtzState.wheelStopTimer) clearTimeout(obsPtzState.wheelStopTimer);
         obsPtzState.wheelStopTimer = setTimeout(() => {
           stopHwPtzMovement();
