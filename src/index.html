@@ -1157,6 +1157,18 @@
           </div>
         </div>
 
+        <!-- Hardware / ONVIF PTZ Mode Switch (shown when obs-ptz WebSocket API is available) -->
+        <div id="ptz-mode-bar" class="ptz-mode-bar" style="display: none;">
+          <div class="ptz-mode-switch" role="tablist" aria-label="PTZ Mode">
+            <button id="btn-ptz-mode-digital" type="button" class="ptz-mode-btn active" role="tab" aria-selected="true">Digital</button>
+            <button id="btn-ptz-mode-hw" type="button" class="ptz-mode-btn" role="tab" aria-selected="false">ONVIF PTZ</button>
+          </div>
+          <div id="ptz-hw-device-wrap" class="ptz-hw-device-wrap" style="display: none;">
+            <select id="select-ptz-hw-device" class="select-blade ptz-hw-select" title="Select obs-ptz camera"></select>
+            <span id="ptz-hw-status-badge" class="ptz-hw-status-badge">Ready</span>
+          </div>
+        </div>
+
         <!-- Notification Banner -->
         <div id="ptz-status-banner" class="properties-status-banner" style="display: none;"></div>
 
@@ -1189,9 +1201,15 @@
             <div class="ptz-crosshair-v"></div>
           </div>
 
+          <!-- ONVIF Gesture Velocity Indicator -->
+          <div id="ptz-hw-drag-indicator" class="ptz-hw-drag-indicator" style="display: none;">
+            <div id="ptz-hw-drag-anchor" class="ptz-hw-drag-anchor"></div>
+            <div id="ptz-hw-drag-puck" class="ptz-hw-drag-puck"></div>
+          </div>
+
           <!-- Gesture Hint Overlay Badge -->
           <div class="ptz-gesture-hint">
-            <span>Touch: Drag to Pan • Pinch to Zoom</span>
+            <span id="ptz-gesture-hint-text">Touch: Drag to Pan • Pinch to Zoom</span>
           </div>
         </div>
 
@@ -1297,10 +1315,14 @@
           <span class="dialog-title-blade">Save PTZ Filter Preset</span>
         </div>
         <form id="form-save-ptz-preset" style="margin-top: 10px; display: flex; flex-direction: column; gap: 12px;">
+          <div id="group-ptz-preset-slot" style="display: none;">
+            <label style="font-size: 12px; color: var(--obs-text-gray);" for="input-ptz-preset-slot">Camera Preset Slot</label>
+            <input id="input-ptz-preset-slot" type="number" min="1" max="255" value="1" class="input-blade" style="width: 100%; margin-top: 4px;" />
+          </div>
           <div>
             <label style="font-size: 12px; color: var(--obs-text-gray);" for="input-ptz-preset-name">Preset Filter Name</label>
             <input id="input-ptz-preset-name" class="input-blade" style="width: 100%; margin-top: 4px;" placeholder="e.g. PTZ - Pastor Close-up" required />
-            <div style="font-size: 11px; color: var(--obs-text-gray); margin-top: 4px;">
+            <div id="ptz-save-preset-help" style="font-size: 11px; color: var(--obs-text-gray); margin-top: 4px;">
               This creates a permanent Crop/Pad filter in OBS Studio under this source so you can toggle it anytime.
             </div>
           </div>
