@@ -1231,10 +1231,15 @@
             </div>
           </div>
 
-          <!-- Hik-Connect Style 360° PTZ Joystick & Directional Controls -->
-          <div class="ptz-control-card">
-            <div class="ptz-card-header">
-              <span>Pan &amp; Tilt (Hik-Connect PTZ)</span>
+          <!-- Hik-Connect Style 360° PTZ Joystick & Directional Controls (Collapsible) -->
+          <div id="ptz-joystick-card" class="ptz-control-card collapsed">
+            <div id="ptz-joystick-header" class="ptz-card-header ptz-collapsible-header" role="button" tabindex="0" aria-expanded="false" aria-controls="ptz-joystick-body">
+              <span class="ptz-collapse-title-wrap">
+                <svg class="ptz-collapse-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="6 9 12 15 18 9"/>
+                </svg>
+                <span>Pan &amp; Tilt (Hik-Connect PTZ)</span>
+              </span>
               <div class="ptz-step-toggles">
                 <button type="button" class="btn-pan-step-size" data-step="0.02">Fine</button>
                 <button type="button" class="btn-pan-step-size active" data-step="0.06">Normal</button>
@@ -1242,7 +1247,7 @@
               </div>
             </div>
 
-            <div class="hik-ptz-controller-wrap">
+            <div id="ptz-joystick-body" class="hik-ptz-controller-wrap">
               <div id="hik-ptz-dial" class="hik-ptz-dial" title="Drag Red Center 360° to Pan • Click Arrows to Step">
                 <!-- Outer Directional Arrow Buttons (Up, Left, Right, Down) -->
                 <button id="btn-ptz-pan-up" type="button" class="hik-arrow-btn hik-arrow-up" title="Tilt Up">

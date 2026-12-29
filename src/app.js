@@ -3135,6 +3135,40 @@ function setupEventListeners() {
   // Setup Gesture Viewport Handlers (Drag to Pan, Pinch to Zoom, Wheel)
   setupPtzGestureHandlers();
 
+  // Setup collapsible Hik-Connect PTZ joystick card (default collapsed to save vertical space)
+  const ptzJoystickCard = document.getElementById('ptz-joystick-card');
+  const ptzJoystickHeader = document.getElementById('ptz-joystick-header');
+  if (ptzJoystickCard && ptzJoystickHeader) {
+    const JOYSTICK_EXPANDED_KEY = 'obs_blade_ptz_joystick_expanded_v1';
+    const applyJoystickCollapsed = (expanded) => {
+      ptzJoystickCard.classList.toggle('collapsed', !expanded);
+      ptzJoystickHeader.setAttribute('aria-expanded', String(expanded));
+    };
+    let isExpanded = false;
+    try {
+      isExpanded = localStorage.getItem(JOYSTICK_EXPANDED_KEY) === '1';
+    } catch (_) {}
+    applyJoystickCollapsed(isExpanded);
+    const toggleJoystickCard = () => {
+      const next = ptzJoystickCard.classList.contains('collapsed');
+      applyJoystickCollapsed(next);
+      try {
+        localStorage.setItem(JOYSTICK_EXPANDED_KEY, next ? '1' : '0');
+      } catch (_) {}
+    };
+    ptzJoystickHeader.addEventListener('click', (e) => {
+      if (e.target.closest('.ptz-step-toggles')) return;
+      toggleJoystickCard();
+    });
+    ptzJoystickHeader.addEventListener('keydown', (e) => {
+      if (e.target.closest('.ptz-step-toggles')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleJoystickCard();
+      }
+    });
+  }
+
   // Setup Hik-Connect Style 360° Analog Joystick
   setupHikJoystick();
 }

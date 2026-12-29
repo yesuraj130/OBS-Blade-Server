@@ -2531,6 +2531,36 @@ body {
   color: #e2e8f0;
 }
 
+.ptz-collapsible-header {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ptz-collapse-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ptz-collapse-chevron {
+  color: #94a3b8;
+  transition: transform 0.18s ease;
+  flex-shrink: 0;
+}
+
+.ptz-control-card.collapsed {
+  gap: 0;
+}
+
+.ptz-control-card.collapsed .ptz-collapse-chevron {
+  transform: rotate(-90deg);
+}
+
+.ptz-control-card.collapsed #ptz-joystick-body {
+  display: none;
+}
+
 .ptz-level-text {
   font-size: 11.5px;
   font-weight: 600;
