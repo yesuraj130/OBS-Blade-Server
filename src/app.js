@@ -357,8 +357,16 @@ const el = {
   hikPtzKnob: document.getElementById('hik-ptz-knob'),
   hikPanXText: document.getElementById('hik-pan-x-text'),
   hikPanYText: document.getElementById('hik-pan-y-text'),
+  ptzPresetsSectionTitle: document.getElementById('ptz-presets-section-title'),
   btnOpenSavePreset: document.getElementById('btn-open-save-preset'),
   ptzPresetsListContainer: document.getElementById('ptz-presets-list-container'),
+  modalHwPresetActions: document.getElementById('modal-hw-preset-actions'),
+  hwPresetSheetTitle: document.getElementById('hw-preset-sheet-title'),
+  btnHwPresetActCall: document.getElementById('btn-hw-preset-act-call'),
+  btnHwPresetActSet: document.getElementById('btn-hw-preset-act-set'),
+  btnHwPresetActRename: document.getElementById('btn-hw-preset-act-rename'),
+  btnHwPresetActDelete: document.getElementById('btn-hw-preset-act-delete'),
+  btnHwPresetActCancel: document.getElementById('btn-hw-preset-act-cancel'),
   btnPtzReturnWide: document.getElementById('btn-ptz-return-wide'),
   btnPtzApplyNow: document.getElementById('btn-ptz-apply-now'),
   modalSavePtzPreset: document.getElementById('modal-save-ptz-preset'),
@@ -3056,6 +3064,64 @@ function setupEventListeners() {
       if (el.inputPtzPresetName) {
         await saveCurrentPtzPreset(el.inputPtzPresetName.value);
       }
+    });
+  }
+
+  if (el.modalHwPresetActions) {
+    el.modalHwPresetActions.addEventListener('click', (e) => {
+      if (e.target === el.modalHwPresetActions) {
+        closeHwPresetActionSheet();
+      }
+    });
+  }
+  if (el.btnHwPresetActCancel) {
+    el.btnHwPresetActCancel.addEventListener('click', (e) => {
+      e.preventDefault();
+      closeHwPresetActionSheet();
+    });
+  }
+  if (el.btnHwPresetActCall) {
+    el.btnHwPresetActCall.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const preset = obsPtzState.actionSheetPreset;
+      closeHwPresetActionSheet();
+      if (preset) await recallHwPtzPreset(preset);
+    });
+  }
+  if (el.btnHwPresetActSet) {
+    el.btnHwPresetActSet.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const preset = obsPtzState.actionSheetPreset;
+      if (!preset) return;
+      if (obsPtzState.pendingSheetConfirm !== 'set') {
+        obsPtzState.pendingSheetConfirm = 'set';
+        syncHwPresetSheetButtons();
+        return;
+      }
+      closeHwPresetActionSheet();
+      await setHwPtzPresetPosition(preset);
+    });
+  }
+  if (el.btnHwPresetActRename) {
+    el.btnHwPresetActRename.addEventListener('click', (e) => {
+      e.preventDefault();
+      const preset = obsPtzState.actionSheetPreset;
+      closeHwPresetActionSheet();
+      if (preset) openRenameHwPtzPresetModal(preset);
+    });
+  }
+  if (el.btnHwPresetActDelete) {
+    el.btnHwPresetActDelete.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const preset = obsPtzState.actionSheetPreset;
+      if (!preset) return;
+      if (obsPtzState.pendingSheetConfirm !== 'delete') {
+        obsPtzState.pendingSheetConfirm = 'delete';
+        syncHwPresetSheetButtons();
+        return;
+      }
+      closeHwPresetActionSheet();
+      await deleteHwPtzPreset(preset);
     });
   }
 
@@ -6865,6 +6931,9 @@ const obsPtzState = {
   thumbsUnsupported: false,
   presetThumbs: {},
   renamingPreset: null,
+  activePresetId: null,
+  actionSheetPreset: null,
+  pendingSheetConfirm: '',
   absReqName: null,
   lastDiscoveryError: '',
   lastMoveSentAt: 0,
@@ -6923,6 +6992,9 @@ function resetObsPtzState(stopTimers = true) {
   obsPtzState.thumbsUnsupported = false;
   obsPtzState.presetThumbs = {};
   obsPtzState.renamingPreset = null;
+  obsPtzState.activePresetId = null;
+  obsPtzState.actionSheetPreset = null;
+  obsPtzState.pendingSheetConfirm = '';
   obsPtzState.absReqName = null;
   obsPtzState.lastDiscoveryError = '';
   obsPtzState.lastMoveSentAt = 0;
@@ -7327,23 +7399,32 @@ function startHwPreviewPolling() {
 }
 
 function stopHwPreviewPolling(withSettleFrame = true) {
-  if (obsPtzState.previewPollTimer) {
-    clearInterval(obsPtzState.previewPollTimer);
-    obsPtzState.previewPollTimer = null;
-  }
   if (obsPtzState.previewSettleTimer) {
     clearTimeout(obsPtzState.previewSettleTimer);
     obsPtzState.previewSettleTimer = null;
   }
-  if (withSettleFrame && isHwPtzMode() && activePtzSession?.sourceName && !isPtzWebRtcPlaying()) {
-    const src = activePtzSession.sourceName;
-    obsPtzState.previewSettleTimer = setTimeout(() => {
-      if (isHwPtzMode() && activePtzSession?.sourceName === src && !isPtzWebRtcPlaying()) {
-        fetchPtzPreviewFrame(src, true, { width: 1280, skipCache: false });
-        fetchHwPtzState();
-      }
-    }, 450);
+  if (!withSettleFrame || !isHwPtzMode() || !activePtzSession?.sourceName || isPtzWebRtcPlaying()) {
+    if (obsPtzState.previewPollTimer) {
+      clearInterval(obsPtzState.previewPollTimer);
+      obsPtzState.previewPollTimer = null;
+    }
+    return;
   }
+  if (!obsPtzState.previewPollTimer) {
+    startHwPreviewPolling();
+  }
+  const src = activePtzSession.sourceName;
+  obsPtzState.previewSettleTimer = setTimeout(() => {
+    obsPtzState.previewSettleTimer = null;
+    if (obsPtzState.previewPollTimer) {
+      clearInterval(obsPtzState.previewPollTimer);
+      obsPtzState.previewPollTimer = null;
+    }
+    if (isHwPtzMode() && activePtzSession?.sourceName === src && !isPtzWebRtcPlaying()) {
+      fetchPtzPreviewFrame(src, true, { width: 1280, skipCache: false });
+      fetchHwPtzState();
+    }
+  }, 3000);
 }
 
 async function flushHwPtzMoves() {
@@ -7455,7 +7536,7 @@ async function triggerHwPtzHome() {
   try {
     await callObsPtzVendorFallback('homeReqName', ['ptz_home', 'ptz_move_home', 'home'], buildHwDevicePayload(obsPtzState.activeDeviceId));
     showPtzBanner('✓ Sent Home command to camera', false);
-    setTimeout(() => stopHwPreviewPolling(true), 1800);
+    stopHwPreviewPolling(true);
   } catch (err) {
     stopHwPreviewPolling(false);
     showPtzBanner(`Home command unavailable: ${err?.message || err}`, true);
@@ -7485,7 +7566,7 @@ async function moveHwPtzAbsZoom(zoomVal) {
       ['ptz_move_abs', 'ptz_set_position'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, { zoom: zoomVal })
     );
-    setTimeout(() => stopHwPreviewPolling(true), 1000);
+    stopHwPreviewPolling(true);
   } catch (err) {
     stopHwPreviewPolling(false);
     showPtzBanner(`Direct zoom not supported: ${err?.message || err}`, true);
@@ -7602,18 +7683,19 @@ function isDefaultVisibleHwPreset(preset) {
 
 async function loadHwPresetThumbnail(preset, imgEl) {
   if (!imgEl || !preset || !preset.hasThumbnail || obsPtzState.thumbsUnsupported || !obsPtzState.available || !obsPtzState.activeDeviceId) return;
+  imgEl.onerror = () => {
+    imgEl.style.display = 'none';
+    imgEl.removeAttribute('src');
+  };
   const cacheKey = `${obsPtzState.activeDeviceId}:${preset.id}`;
   if (obsPtzState.presetThumbs[cacheKey]) {
     imgEl.src = obsPtzState.presetThumbs[cacheKey];
     imgEl.style.display = 'block';
     return;
   }
-  if (preset.thumbnail && (preset.thumbnail.startsWith('data:') || preset.thumbnail.length > 100)) {
-    const src = preset.thumbnail.startsWith('data:')
-      ? preset.thumbnail
-      : `data:image/jpeg;base64,${preset.thumbnail}`;
-    obsPtzState.presetThumbs[cacheKey] = src;
-    imgEl.src = src;
+  if (preset.thumbnail && preset.thumbnail.startsWith('data:')) {
+    obsPtzState.presetThumbs[cacheKey] = preset.thumbnail;
+    imgEl.src = preset.thumbnail;
     imgEl.style.display = 'block';
     return;
   }
@@ -7623,9 +7705,10 @@ async function loadHwPresetThumbnail(preset, imgEl) {
       ['ptz_preset_get_thumbnail', 'preset_get_thumbnail'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id })
     );
-    const imgData = data?.imageData || data?.thumbnail || data?.image || (typeof data === 'string' ? data : '');
+    const imgData = data?.data || data?.imageData || data?.thumbnail || data?.image || (typeof data === 'string' ? data : '');
+    const mime = (typeof data?.mime === 'string' && data.mime.trim()) ? data.mime.trim() : 'image/jpeg';
     if (imgData && typeof imgData === 'string') {
-      const src = imgData.startsWith('data:') ? imgData : `data:image/jpeg;base64,${imgData}`;
+      const src = imgData.startsWith('data:') ? imgData : `data:${mime};base64,${imgData}`;
       obsPtzState.presetThumbs[cacheKey] = src;
       if (imgEl.isConnected) {
         imgEl.src = src;
@@ -7660,9 +7743,11 @@ function renderHwPtzPresetsList() {
   const hasHidden = presets.length > displayList.length || (obsPtzState.showAllPresets && presets.length > 16);
 
   el.ptzPresetsListContainer.innerHTML = '';
+  el.ptzPresetsListContainer.classList.add('hik-presets-mode');
   displayList.forEach((preset) => {
     const card = document.createElement('div');
-    card.className = 'ptz-preset-item-card';
+    const isActive = obsPtzState.activePresetId != null && String(obsPtzState.activePresetId) === String(preset.id);
+    card.className = `ptz-preset-item-card hik-hw-preset${isActive ? ' active' : ''}`;
     card.innerHTML = `
       <div class="ptz-preset-info-left">
         <img class="ptz-preset-thumb" alt="" style="display: none;" />
@@ -7670,12 +7755,11 @@ function renderHwPtzPresetsList() {
         <span class="ptz-preset-name">${escapeHtml(preset.name)}</span>
       </div>
       <div class="ptz-preset-actions-right">
-        <button type="button" class="btn-ptz-preset-rename" title="Rename Camera Preset">Rename</button>
-        <button type="button" class="btn-ptz-preset-recall" title="Recall Camera Preset">Recall</button>
-        <button type="button" class="btn-filter-trash" title="Delete Camera Preset">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="3 6 5 6 21 6"/>
-            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+        <button type="button" class="btn-ptz-preset-more" title="Preset Options" aria-label="Preset Options">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="12" cy="5" r="2"/>
+            <circle cx="12" cy="12" r="2"/>
+            <circle cx="12" cy="19" r="2"/>
           </svg>
         </button>
       </div>
@@ -7684,20 +7768,25 @@ function renderHwPtzPresetsList() {
       const thumbImg = card.querySelector('.ptz-preset-thumb');
       loadHwPresetThumbnail(preset, thumbImg);
     }
-    const btnRename = card.querySelector('.btn-ptz-preset-rename');
-    btnRename.addEventListener('click', (e) => {
-      e.preventDefault();
-      openRenameHwPtzPresetModal(preset);
+    let suppressClickUntil = 0;
+    attachLongPressAndContextMenu(card, () => {
+      suppressClickUntil = Date.now() + 700;
+      openHwPresetActionSheet(preset);
     });
-    const btnRecall = card.querySelector('.btn-ptz-preset-recall');
-    btnRecall.addEventListener('click', async (e) => {
+    card.addEventListener('click', async (e) => {
+      if (Date.now() < suppressClickUntil) {
+        e.preventDefault();
+        return;
+      }
+      if (e.target.closest('.btn-ptz-preset-more')) return;
       e.preventDefault();
       await recallHwPtzPreset(preset);
     });
-    const btnDelete = card.querySelector('.btn-filter-trash');
-    btnDelete.addEventListener('click', async (e) => {
+    const btnMore = card.querySelector('.btn-ptz-preset-more');
+    btnMore.addEventListener('click', (e) => {
       e.preventDefault();
-      await deleteHwPtzPreset(preset);
+      e.stopPropagation();
+      openHwPresetActionSheet(preset);
     });
     el.ptzPresetsListContainer.appendChild(card);
   });
@@ -7786,8 +7875,68 @@ async function loadHwPtzPresetsList() {
   }
 }
 
+function syncHwPresetSheetButtons() {
+  const preset = obsPtzState.actionSheetPreset;
+  const slotLabel = preset ? `#${preset.slot}` : '';
+  if (el.btnHwPresetActSet) {
+    const confirmingSet = obsPtzState.pendingSheetConfirm === 'set';
+    el.btnHwPresetActSet.classList.toggle('confirming', confirmingSet);
+    el.btnHwPresetActSet.textContent = confirmingSet
+      ? `Tap again to overwrite ${slotLabel}`
+      : 'Set to Current Position';
+  }
+  if (el.btnHwPresetActDelete) {
+    const confirmingDel = obsPtzState.pendingSheetConfirm === 'delete';
+    el.btnHwPresetActDelete.classList.toggle('confirming', confirmingDel);
+    el.btnHwPresetActDelete.textContent = confirmingDel
+      ? `Tap again to delete ${slotLabel}`
+      : 'Delete';
+  }
+}
+
+function openHwPresetActionSheet(preset) {
+  if (!preset || !el.modalHwPresetActions) return;
+  obsPtzState.actionSheetPreset = preset;
+  obsPtzState.pendingSheetConfirm = '';
+  if (el.hwPresetSheetTitle) {
+    el.hwPresetSheetTitle.textContent = `#${preset.slot} — ${preset.name}`;
+  }
+  syncHwPresetSheetButtons();
+  el.modalHwPresetActions.classList.add('open');
+  pushDialogBack('modal-hw-preset-actions', closeHwPresetActionSheet);
+}
+
+function closeHwPresetActionSheet() {
+  if (el.modalHwPresetActions) {
+    el.modalHwPresetActions.classList.remove('open');
+  }
+  popDialogBack('modal-hw-preset-actions');
+  obsPtzState.actionSheetPreset = null;
+  obsPtzState.pendingSheetConfirm = '';
+  syncHwPresetSheetButtons();
+}
+
+async function setHwPtzPresetPosition(preset) {
+  if (!obsPtzState.available || !obsPtzState.activeDeviceId || !preset) return;
+  try {
+    await callObsPtzVendorFallback(
+      'saveReqName',
+      ['ptz_preset_save', 'ptz_preset_set', 'preset_save'],
+      buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id })
+    );
+    delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${preset.id}`];
+    obsPtzState.activePresetId = preset.id;
+    showPtzBanner(`✓ Set preset #${preset.slot} "${preset.name}" to current position`, false);
+    await loadHwPtzPresetsList();
+  } catch (err) {
+    showPtzBanner(`Error setting preset position: ${err?.message || err}`, true);
+  }
+}
+
 async function recallHwPtzPreset(preset) {
   if (!obsPtzState.available || !obsPtzState.activeDeviceId || !preset) return;
+  obsPtzState.activePresetId = preset.id;
+  renderHwPtzPresetsList();
   startHwPreviewPolling();
   try {
     await callObsPtzVendorFallback(
@@ -7795,8 +7944,8 @@ async function recallHwPtzPreset(preset) {
       ['ptz_preset_recall', 'preset_recall'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id })
     );
-    showPtzBanner(`✓ Recalled preset "${preset.name}"`, false);
-    setTimeout(() => stopHwPreviewPolling(true), 1600);
+    showPtzBanner(`✓ Called preset "${preset.name}"`, false);
+    stopHwPreviewPolling(true);
   } catch (err) {
     stopHwPreviewPolling(false);
     showPtzBanner(`Error recalling preset: ${err?.message || err}`, true);
@@ -7821,11 +7970,22 @@ async function saveHwPtzPreset(slot, name) {
       ['ptz_preset_save', 'ptz_preset_set', 'preset_save'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
         id: presetId,
-        name: cleanName || `Preset ${slotNum}`,
       })
     );
+    const finalName = cleanName || `Preset ${slotNum}`;
+    if (cleanName) {
+      await callObsPtzVendor(
+        'ptz_preset_update',
+        buildHwDevicePayload(obsPtzState.activeDeviceId, {
+          id: presetId,
+          changes: { name: finalName },
+        })
+      ).catch((renameErr) => {
+        console.warn('[obs-ptz Save Name Update Failed]', renameErr?.message || renameErr);
+      });
+    }
     delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${presetId}`];
-    showPtzBanner(`✓ Saved camera preset #${slotNum} "${cleanName || `Preset ${slotNum}`}"`, false);
+    showPtzBanner(`✓ Saved camera preset #${slotNum} "${finalName}"`, false);
     await loadHwPtzPresetsList();
     closeSavePtzPresetModal();
   } catch (err) {
@@ -7838,12 +7998,11 @@ async function renameHwPtzPreset(preset, name) {
   const cleanName = String(name || '').trim();
   if (!cleanName) return;
   try {
-    await callObsPtzVendorFallback(
-      'renameReqName',
-      ['ptz_preset_rename', 'preset_rename'],
+    await callObsPtzVendor(
+      'ptz_preset_update',
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
         id: preset.id,
-        name: cleanName,
+        changes: { name: cleanName },
       })
     );
     showPtzBanner(`✓ Renamed preset #${preset.slot} to "${cleanName}"`, false);
@@ -7859,7 +8018,7 @@ async function deleteHwPtzPreset(preset) {
   try {
     await callObsPtzVendorFallback(
       'deleteReqName',
-      ['ptz_preset_clear', 'ptz_preset_delete', 'ptz_preset_remove', 'preset_delete'],
+      ['ptz_preset_delete', 'ptz_preset_clear', 'ptz_preset_remove', 'preset_delete'],
       buildHwDevicePayload(obsPtzState.activeDeviceId, {
         id: preset.id,
       })
@@ -7967,9 +8126,16 @@ function syncPtzModeUi() {
   if (el.btnPtzPanCenter) {
     el.btnPtzPanCenter.textContent = hw ? 'Home' : 'Center';
   }
+  if (el.ptzPresetsSectionTitle) {
+    el.ptzPresetsSectionTitle.textContent = hw ? 'Presets' : 'Saved PTZ Filter Presets';
+  }
   if (el.btnOpenSavePreset) {
+    el.btnOpenSavePreset.style.display = hw ? 'none' : '';
     const span = el.btnOpenSavePreset.querySelector('span');
     if (span) span.textContent = hw ? 'Save Preset' : 'Save as Filter Preset';
+  }
+  if (el.ptzPresetsListContainer && !hw) {
+    el.ptzPresetsListContainer.classList.remove('hik-presets-mode');
   }
   if (el.btnPtzReturnWide) {
     el.btnPtzReturnWide.textContent = hw ? 'Stop / Home' : 'Return to Wide (Reset)';
@@ -8341,6 +8507,7 @@ async function closePtzModal() {
   }
   stopHikJoystickVelocityLoop();
   stopPtzWebRtcSession();
+  closeHwPresetActionSheet();
   if (isHwPtzMode()) {
     await stopHwPtzMovement();
     stopHwPreviewPolling(false);

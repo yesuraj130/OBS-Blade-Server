@@ -1290,7 +1290,7 @@
           <!-- Filter Presets Section -->
           <div class="ptz-control-card">
             <div class="ptz-card-header">
-              <span>Saved PTZ Filter Presets</span>
+              <span id="ptz-presets-section-title">Saved PTZ Filter Presets</span>
               <button id="btn-open-save-preset" type="button" class="btn-blue-primary btn-save-preset-action">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 <span>Save as Filter Preset</span>
@@ -1333,6 +1333,22 @@
             <button id="btn-submit-save-ptz-preset" type="submit" class="btn-blue-primary">Save Filter</button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <!-- 14b. Hik-Connect Style Hardware Preset Action Sheet -->
+    <div id="modal-hw-preset-actions" class="blade-dialog-overlay hw-preset-sheet-overlay">
+      <div class="hw-preset-action-sheet">
+        <div class="hw-preset-sheet-header">
+          <span id="hw-preset-sheet-title" class="hw-preset-sheet-title">Preset #1</span>
+        </div>
+        <div class="hw-preset-sheet-list">
+          <button id="btn-hw-preset-act-call" type="button" class="hw-preset-sheet-btn primary">Call</button>
+          <button id="btn-hw-preset-act-set" type="button" class="hw-preset-sheet-btn">Set to Current Position</button>
+          <button id="btn-hw-preset-act-rename" type="button" class="hw-preset-sheet-btn">Rename</button>
+          <button id="btn-hw-preset-act-delete" type="button" class="hw-preset-sheet-btn danger">Delete</button>
+        </div>
+        <button id="btn-hw-preset-act-cancel" type="button" class="hw-preset-sheet-btn cancel">Cancel</button>
       </div>
     </div>
 
