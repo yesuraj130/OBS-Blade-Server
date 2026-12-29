@@ -2402,6 +2402,18 @@ body {
   object-fit: fill;
   pointer-events: none;
   user-select: none;
+  z-index: 1;
+}
+
+.ptz-live-video {
+  position: absolute;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+  background: transparent;
+  z-index: 2;
 }
 
 .full-preview-loading {

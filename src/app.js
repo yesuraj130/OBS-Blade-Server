@@ -340,6 +340,7 @@ const el = {
   ptzGestureViewport: document.getElementById('ptz-gesture-viewport'),
   ptzCropMask: document.getElementById('ptz-crop-mask'),
   ptzLiveImg: document.getElementById('ptz-live-img'),
+  ptzLiveVideo: document.getElementById('ptz-live-video'),
   ptzLoadingSpinner: document.getElementById('ptz-loading-spinner'),
   ptzPreviewFallback: document.getElementById('ptz-preview-fallback'),
   ptzZoomLevelText: document.getElementById('ptz-zoom-level-text'),
@@ -1180,6 +1181,7 @@ function setupObsEvents() {
 
   state.obs.on('ConnectionClosed', (err) => {
     resetObsPtzState(true);
+    if (typeof stopPtzWebRtcSession === 'function') stopPtzWebRtcSession();
     if (state.obsStatus === 'connected') {
       const reason = err?.message || obsLastError || 'Connection closed';
       setObsStatus('disconnected', reason);
@@ -1323,6 +1325,7 @@ function setupObsEvents() {
 
   state.obs.on('VendorEvent', (data) => {
     handleObsPtzVendorEvent(data);
+    handleObsGstreamerVendorEvent(data);
   });
 }
 
@@ -2724,6 +2727,9 @@ function setupEventListeners() {
       e.preventDefault();
       if (activePtzSession) {
         fetchPtzPreviewFrame(activePtzSession.sourceName);
+        if (!isPtzWebRtcPlaying()) {
+          startPtzWebRtcPreview(activePtzSession.sourceName);
+        }
       }
     });
   }
@@ -6341,6 +6347,472 @@ let hikJoystickLastTime = 0;
 let hikJoystickDeflection = { x: 0, y: 0 };
 let isJoystickDragging = false;
 
+// --- obs-gstreamer Zero-Reencode RTSP-to-WHEP Live Preview Adapter ---
+const OBS_GSTREAMER_VENDOR = 'obs-gstreamer';
+const OBS_GSTREAMER_DEFAULT_PROTOCOL = 'auto';
+
+const obsWebRtcState = {
+  generation: 0,
+  sourceName: '',
+  streamId: '',
+  whepUrl: '',
+  sessionUrl: '',
+  pc: null,
+  stream: null,
+  playing: false,
+  connecting: false,
+  state: 'idle',
+  codec: 'unknown',
+  disconnectTimer: null,
+  readyWaiters: [],
+};
+
+function isPtzWebRtcPlaying() {
+  return !!(
+    obsWebRtcState.playing &&
+    el.ptzLiveVideo &&
+    el.ptzLiveVideo.style.display !== 'none' &&
+    el.ptzLiveVideo.srcObject
+  );
+}
+
+function getObsWebSocketPublicHost() {
+  try {
+    if (state.url) {
+      const host = new URL(state.url).hostname;
+      if (host) return host;
+    }
+  } catch (_) {}
+  return window.location.hostname || '127.0.0.1';
+}
+
+function normalizeWhepUrlForClient(whepUrl, publicHost) {
+  if (!whepUrl) return '';
+  try {
+    const parsed = new URL(whepUrl);
+    const isLoopback = (h) => !h || h === '0.0.0.0' || h === '127.0.0.1' || h === 'localhost' || h === '::1';
+    if (parsed.hostname === '0.0.0.0' || (isLoopback(parsed.hostname) && publicHost && !isLoopback(publicHost))) {
+      parsed.hostname = publicHost;
+      return parsed.toString();
+    }
+    return parsed.toString();
+  } catch (_) {
+    return whepUrl;
+  }
+}
+
+function resolveWebRtcReadyWaiters(streamId, streamState, errorMsg = '') {
+  if (!streamId || obsWebRtcState.readyWaiters.length === 0) return;
+  const remaining = [];
+  for (const waiter of obsWebRtcState.readyWaiters) {
+    if (waiter.streamId !== streamId) {
+      remaining.push(waiter);
+      continue;
+    }
+    if (streamState === 'ready' || streamState === 'streaming') {
+      waiter.resolve(streamState);
+    } else if (streamState === 'failed' || streamState === 'stopped') {
+      waiter.reject(new Error(errorMsg || `WebRTC stream ${streamState}`));
+    } else {
+      remaining.push(waiter);
+    }
+  }
+  obsWebRtcState.readyWaiters = remaining;
+}
+
+function handleObsGstreamerVendorEvent(data) {
+  if (!data || data.vendorName !== OBS_GSTREAMER_VENDOR) return;
+  const eventType = data.eventType;
+  const payload = data.eventData || {};
+  if (eventType === 'webrtc_stream_state') {
+    const streamId = String(payload.stream_id || '');
+    const nextState = String(payload.state || '');
+    if (streamId && streamId === obsWebRtcState.streamId) {
+      obsWebRtcState.state = nextState;
+      if (payload.codec) obsWebRtcState.codec = String(payload.codec);
+      if (payload.whep_url) {
+        obsWebRtcState.whepUrl = normalizeWhepUrlForClient(payload.whep_url, getObsWebSocketPublicHost());
+      }
+      if (nextState === 'failed' || nextState === 'stopped') {
+        const src = obsWebRtcState.sourceName;
+        stopPtzWebRtcSession();
+        if (src && activePtzSession?.sourceName === src) {
+          fetchPtzPreviewFrame(src, true, { width: 1280, skipCache: false });
+        }
+      }
+    }
+    resolveWebRtcReadyWaiters(streamId, nextState, payload.error || '');
+  }
+}
+
+function applyPtzLiveVideoGeometry(geom) {
+  if (!el.ptzLiveVideo) return;
+  if (isHwPtzMode()) {
+    el.ptzLiveVideo.style.width = '100%';
+    el.ptzLiveVideo.style.height = '100%';
+    el.ptzLiveVideo.style.left = '0px';
+    el.ptzLiveVideo.style.top = '0px';
+    el.ptzLiveVideo.style.objectFit = 'contain';
+    el.ptzLiveVideo.style.transform = '';
+    return;
+  }
+  if (!geom || !activePtzSession) return;
+  const scaleX = activePtzSession.dispScaleX || 1;
+  const scaleY = activePtzSession.dispScaleY || 1;
+  el.ptzLiveVideo.style.width = `${geom.srcW * scaleX}px`;
+  el.ptzLiveVideo.style.height = `${geom.srcH * scaleY}px`;
+  el.ptzLiveVideo.style.left = `${-geom.left * scaleX}px`;
+  el.ptzLiveVideo.style.top = `${-geom.top * scaleY}px`;
+  el.ptzLiveVideo.style.objectFit = 'fill';
+  el.ptzLiveVideo.style.transform = '';
+}
+
+function stopPtzWebRtcSession() {
+  obsWebRtcState.generation += 1;
+  if (obsWebRtcState.disconnectTimer) {
+    clearTimeout(obsWebRtcState.disconnectTimer);
+    obsWebRtcState.disconnectTimer = null;
+  }
+  const waiters = obsWebRtcState.readyWaiters;
+  obsWebRtcState.readyWaiters = [];
+  for (const w of waiters) {
+    try {
+      w.reject(new Error('WebRTC session closed'));
+    } catch (_) {}
+  }
+
+  const sessionUrl = obsWebRtcState.sessionUrl;
+  obsWebRtcState.sessionUrl = '';
+  const pc = obsWebRtcState.pc;
+  obsWebRtcState.pc = null;
+  obsWebRtcState.stream = null;
+  obsWebRtcState.sourceName = '';
+  obsWebRtcState.streamId = '';
+  obsWebRtcState.whepUrl = '';
+  obsWebRtcState.playing = false;
+  obsWebRtcState.connecting = false;
+  obsWebRtcState.state = 'idle';
+  obsWebRtcState.codec = 'unknown';
+
+  if (pc) {
+    try {
+      pc.ontrack = null;
+      pc.onconnectionstatechange = null;
+      pc.oniceconnectionstatechange = null;
+      pc.close();
+    } catch (_) {}
+  }
+  if (el.ptzLiveVideo) {
+    try {
+      el.ptzLiveVideo.pause();
+    } catch (_) {}
+    el.ptzLiveVideo.srcObject = null;
+    el.ptzLiveVideo.style.display = 'none';
+  }
+  if (sessionUrl) {
+    try {
+      fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+    } catch (_) {}
+  }
+}
+
+async function callObsGstreamerVendor(requestType, requestData = {}) {
+  const res = await state.obs.call('CallVendorRequest', {
+    vendorName: OBS_GSTREAMER_VENDOR,
+    requestType,
+    requestData,
+  });
+  const data = res?.responseData || {};
+  if (data && typeof data === 'object' && data.error) {
+    const err = new Error(data.message || String(data.error));
+    err.vendorError = data.error;
+    throw err;
+  }
+  return data;
+}
+
+function waitForWebRtcStreamReady(streamId, gen, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    if (obsWebRtcState.generation !== gen) {
+      reject(new Error('WebRTC session superseded'));
+      return;
+    }
+    if (obsWebRtcState.state === 'ready' || obsWebRtcState.state === 'streaming') {
+      resolve(obsWebRtcState.state);
+      return;
+    }
+    if (obsWebRtcState.state === 'failed' || obsWebRtcState.state === 'stopped') {
+      reject(new Error(`WebRTC stream ${obsWebRtcState.state}`));
+      return;
+    }
+
+    let settled = false;
+    let pollTimer = null;
+    let timeoutTimer = null;
+    const finish = (ok, val) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer) clearInterval(pollTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      obsWebRtcState.readyWaiters = obsWebRtcState.readyWaiters.filter((w) => w !== waiter);
+      if (ok) resolve(val);
+      else reject(val);
+    };
+
+    const waiter = {
+      streamId,
+      resolve: (st) => finish(true, st),
+      reject: (err) => finish(false, err),
+    };
+    obsWebRtcState.readyWaiters.push(waiter);
+
+    pollTimer = setInterval(async () => {
+      if (settled || obsWebRtcState.generation !== gen || state.obsStatus !== 'connected') {
+        finish(false, new Error('WebRTC wait aborted'));
+        return;
+      }
+      try {
+        const status = await callObsGstreamerVendor('webrtc_get_status', { stream_id: streamId });
+        if (settled || obsWebRtcState.generation !== gen) return;
+        const st = String(status?.state || '');
+        if (st) obsWebRtcState.state = st;
+        if (status?.codec) obsWebRtcState.codec = String(status.codec);
+        if (status?.whep_url) {
+          obsWebRtcState.whepUrl = normalizeWhepUrlForClient(status.whep_url, getObsWebSocketPublicHost());
+        }
+        if (st === 'ready' || st === 'streaming') {
+          finish(true, st);
+        } else if (st === 'failed' || st === 'stopped') {
+          finish(false, new Error(status?.error || `WebRTC stream ${st}`));
+        }
+      } catch (_) {}
+    }, 400);
+
+    timeoutTimer = setTimeout(() => {
+      finish(false, new Error('Timed out waiting for WebRTC stream ready'));
+    }, timeoutMs);
+  });
+}
+
+function waitForIceGatheringComplete(pc, timeoutMs = 1500) {
+  if (!pc || pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      pc.removeEventListener('icegatheringstatechange', onState);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onState = () => {
+      if (pc.iceGatheringState === 'complete') finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', onState);
+  });
+}
+
+async function startPtzWebRtcPreview(sourceName) {
+  if (!sourceName || !el.ptzLiveVideo || typeof RTCPeerConnection !== 'function') return false;
+  if (state.obsStatus !== 'connected' || !state.obs?.identified) return false;
+  if (!activePtzSession || activePtzSession.sourceName !== sourceName) return false;
+  if (isConnectedToLocalSimulator()) return false;
+  if (obsWebRtcState.sourceName === sourceName && (obsWebRtcState.playing || obsWebRtcState.connecting)) {
+    return true;
+  }
+
+  stopPtzWebRtcSession();
+  const gen = ++obsWebRtcState.generation;
+  obsWebRtcState.sourceName = sourceName;
+  obsWebRtcState.connecting = true;
+
+  try {
+    const settingsRes = await state.obs.call('GetInputSettings', { inputName: sourceName });
+    if (obsWebRtcState.generation !== gen || activePtzSession?.sourceName !== sourceName) return false;
+    const { rtspUrl } = extractMediaTargetFromObsSettings(settingsRes?.inputSettings);
+    if (!rtspUrl) {
+      obsWebRtcState.connecting = false;
+      obsWebRtcState.sourceName = '';
+      return false;
+    }
+
+    const publicHost = getObsWebSocketPublicHost();
+    const startRes = await callObsGstreamerVendor('webrtc_start_rtsp', {
+      rtsp_url: rtspUrl,
+      protocol: OBS_GSTREAMER_DEFAULT_PROTOCOL,
+      public_host: publicHost,
+      stun_server: '',
+      turn_server: '',
+      max_viewers: 4,
+      latency_ms: 0,
+    });
+    if (obsWebRtcState.generation !== gen || activePtzSession?.sourceName !== sourceName) return false;
+
+    const streamId = String(startRes?.stream_id || '');
+    const whepUrl = normalizeWhepUrlForClient(String(startRes?.whep_url || ''), publicHost);
+    if (!streamId || !whepUrl) {
+      throw new Error('obs-gstreamer did not return stream_id/whep_url');
+    }
+
+    obsWebRtcState.streamId = streamId;
+    obsWebRtcState.whepUrl = whepUrl;
+    obsWebRtcState.state = String(startRes?.state || 'starting');
+    obsWebRtcState.codec = String(startRes?.codec || 'unknown');
+
+    if (obsWebRtcState.state === 'starting') {
+      await waitForWebRtcStreamReady(streamId, gen, 8000);
+      if (obsWebRtcState.generation !== gen || activePtzSession?.sourceName !== sourceName) return false;
+    }
+
+    const pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+    obsWebRtcState.pc = pc;
+    pc.addTransceiver('video', { direction: 'recvonly' });
+
+    const markVideoActive = () => {
+      if (obsWebRtcState.generation !== gen || !activePtzSession || activePtzSession.sourceName !== sourceName) return;
+      if (!el.ptzLiveVideo || !el.ptzLiveVideo.srcObject) return;
+      obsWebRtcState.playing = true;
+      obsWebRtcState.connecting = false;
+      el.ptzLiveVideo.style.display = 'block';
+      if (el.ptzPreviewFallback) el.ptzPreviewFallback.style.display = 'none';
+      if (isHwPtzMode()) {
+        applyPtzLiveVideoGeometry(null);
+      } else {
+        updatePtzUiIndicators();
+      }
+      if (obsPtzState.previewPollTimer) {
+        stopHwPreviewPolling(false);
+      }
+    };
+
+    const handlePlaybackLoss = () => {
+      if (obsWebRtcState.generation !== gen) return;
+      const src = obsWebRtcState.sourceName;
+      stopPtzWebRtcSession();
+      if (src && activePtzSession?.sourceName === src) {
+        fetchPtzPreviewFrame(src, true, { width: 1280, skipCache: false });
+      }
+    };
+
+    pc.ontrack = (ev) => {
+      if (obsWebRtcState.generation !== gen) return;
+      const receiver = ev.receiver;
+      if (receiver) {
+        try {
+          if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
+        } catch (_) {}
+        try {
+          if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
+        } catch (_) {}
+      }
+      const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+      obsWebRtcState.stream = stream;
+      if (el.ptzLiveVideo) {
+        el.ptzLiveVideo.muted = true;
+        el.ptzLiveVideo.playsInline = true;
+        el.ptzLiveVideo.autoplay = true;
+        el.ptzLiveVideo.srcObject = stream;
+        el.ptzLiveVideo.onloadeddata = markVideoActive;
+        el.ptzLiveVideo.onplaying = markVideoActive;
+        const playPromise = el.ptzLiveVideo.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {});
+        }
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (obsWebRtcState.generation !== gen) return;
+      const st = pc.connectionState;
+      if (st === 'connected') {
+        if (obsWebRtcState.disconnectTimer) {
+          clearTimeout(obsWebRtcState.disconnectTimer);
+          obsWebRtcState.disconnectTimer = null;
+        }
+        if (el.ptzLiveVideo && el.ptzLiveVideo.videoWidth > 0) markVideoActive();
+      } else if (st === 'disconnected') {
+        if (!obsWebRtcState.disconnectTimer) {
+          obsWebRtcState.disconnectTimer = setTimeout(() => {
+            if (obsWebRtcState.generation === gen && pc.connectionState !== 'connected') {
+              handlePlaybackLoss();
+            }
+          }, 3000);
+        }
+      } else if (st === 'failed' || st === 'closed') {
+        handlePlaybackLoss();
+      }
+    };
+
+    const offer = await pc.createOffer();
+    if (obsWebRtcState.generation !== gen) return false;
+    await pc.setLocalDescription(offer);
+    await waitForIceGatheringComplete(pc, 1500);
+    if (obsWebRtcState.generation !== gen || !pc.localDescription?.sdp) return false;
+
+    const targetWhepUrl = obsWebRtcState.whepUrl || whepUrl;
+    let whepRes = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      whepRes = await fetch(targetWhepUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/sdp',
+          Accept: 'application/sdp',
+        },
+        body: pc.localDescription.sdp,
+      });
+      if (obsWebRtcState.generation !== gen) return false;
+      if ((whepRes.status === 404 || whepRes.status === 503) && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      break;
+    }
+
+    if (!whepRes || !whepRes.ok) {
+      throw new Error(`WHEP HTTP ${whepRes ? whepRes.status : 'error'}`);
+    }
+
+    const locationHeader = whepRes.headers.get('Location');
+    if (locationHeader) {
+      try {
+        obsWebRtcState.sessionUrl = new URL(locationHeader, targetWhepUrl).href;
+      } catch (_) {}
+    }
+
+    const answerSdp = await whepRes.text();
+    if (obsWebRtcState.generation !== gen) {
+      if (obsWebRtcState.sessionUrl) {
+        fetch(obsWebRtcState.sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+        obsWebRtcState.sessionUrl = '';
+      }
+      return false;
+    }
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    return true;
+  } catch (err) {
+    if (obsWebRtcState.generation === gen) {
+      console.warn('[obs-gstreamer WHEP Fallback]', err?.message || err);
+      stopPtzWebRtcSession();
+    }
+    return false;
+  }
+}
+
+if (typeof window !== 'undefined' && !window.__obsWebRtcLifecycleBound) {
+  window.__obsWebRtcLifecycleBound = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopPtzWebRtcSession();
+    } else if (activePtzSession?.sourceName && el.modalPtz?.classList.contains('open')) {
+      startPtzWebRtcPreview(activePtzSession.sourceName);
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    stopPtzWebRtcSession();
+  });
+}
+
 // --- obs-ptz (v1.0.0-beta5) Hardware / ONVIF PTZ Adapter ---
 const OBS_PTZ_VENDOR_CANDIDATES = ['obs-ptz', 'ca.secretlab.obs-ptz', 'ptz-controls'];
 const OBS_PTZ_SOURCE_MAP_KEY = 'obs_blade_ptz_hw_map_v1';
@@ -6832,6 +7304,7 @@ function updateHwPositionReadout() {
 
 function startHwPreviewPolling() {
   if (!isHwPtzMode() || !activePtzSession?.sourceName) return;
+  if (isPtzWebRtcPlaying()) return;
   if (obsPtzState.previewSettleTimer) {
     clearTimeout(obsPtzState.previewSettleTimer);
     obsPtzState.previewSettleTimer = null;
@@ -6839,7 +7312,7 @@ function startHwPreviewPolling() {
   if (obsPtzState.previewPollTimer) return;
   const src = activePtzSession.sourceName;
   obsPtzState.previewPollTimer = setInterval(async () => {
-    if (!isHwPtzMode() || !activePtzSession || activePtzSession.sourceName !== src) {
+    if (!isHwPtzMode() || !activePtzSession || activePtzSession.sourceName !== src || isPtzWebRtcPlaying()) {
       stopHwPreviewPolling(false);
       return;
     }
@@ -6862,10 +7335,10 @@ function stopHwPreviewPolling(withSettleFrame = true) {
     clearTimeout(obsPtzState.previewSettleTimer);
     obsPtzState.previewSettleTimer = null;
   }
-  if (withSettleFrame && isHwPtzMode() && activePtzSession?.sourceName) {
+  if (withSettleFrame && isHwPtzMode() && activePtzSession?.sourceName && !isPtzWebRtcPlaying()) {
     const src = activePtzSession.sourceName;
     obsPtzState.previewSettleTimer = setTimeout(() => {
-      if (isHwPtzMode() && activePtzSession?.sourceName === src) {
+      if (isHwPtzMode() && activePtzSession?.sourceName === src && !isPtzWebRtcPlaying()) {
         fetchPtzPreviewFrame(src, true, { width: 1280, skipCache: false });
         fetchHwPtzState();
       }
@@ -7538,6 +8011,7 @@ async function setPtzModalMode(mode) {
       el.ptzLiveImg.style.top = '0px';
       el.ptzLiveImg.style.objectFit = 'contain';
     }
+    if (isPtzWebRtcPlaying()) applyPtzLiveVideoGeometry(null);
     updateHwPositionReadout();
     await refreshHwPtzStateAndPresets(false);
   } else {
@@ -7816,6 +8290,7 @@ async function openPtzModal(sceneName, item) {
     }
     updateHwPositionReadout();
     fetchPtzPreviewFrame(item.sourceName, false, { width: 1280, skipCache: false });
+    startPtzWebRtcPreview(item.sourceName);
     await Promise.all([fetchHwPtzState(), loadHwPtzPresetsList()]);
   } else {
     if (el.ptzModeBar) el.ptzModeBar.style.display = obsPtzState.available ? 'flex' : 'none';
@@ -7823,8 +8298,9 @@ async function openPtzModal(sceneName, item) {
     updatePtzViewportSize();
     updatePtzUiIndicators();
 
-    // 1. Refresh fresh live preview frame from OBS
+    // 1. Refresh fresh live preview frame from OBS & auto-start WebRTC live video if RTSP
     fetchPtzPreviewFrame(item.sourceName, false, { width: 1280, skipCache: false });
+    startPtzWebRtcPreview(item.sourceName);
 
     // 2. Load existing PTZ filter presets on this source
     await loadPtzPresetsList(item.sourceName);
@@ -7864,6 +8340,7 @@ async function closePtzModal() {
     ptzDispatchTimeout = null;
   }
   stopHikJoystickVelocityLoop();
+  stopPtzWebRtcSession();
   if (isHwPtzMode()) {
     await stopHwPtzMovement();
     stopHwPreviewPolling(false);
@@ -8264,6 +8741,7 @@ function updatePtzUiIndicators() {
 
     activePtzSession.dispScaleX = scaleX;
     activePtzSession.dispScaleY = scaleY;
+    applyPtzLiveVideoGeometry(geom);
   }
 
   // Update Hik-Connect 360° red joystick puck and coordinates
