@@ -1165,7 +1165,8 @@
           </div>
           <div id="ptz-hw-device-wrap" class="ptz-hw-device-wrap" style="display: none;">
             <select id="select-ptz-hw-device" class="select-blade ptz-hw-select" title="Select obs-ptz camera"></select>
-            <button id="btn-ptz-hw-calibrate" type="button" class="btn-ptz-cal-trigger" title="Auto-Calibrate ONVIF PTZ">Calibrate</button>
+            <button id="btn-ptz-hw-abs-preview" type="button" class="btn-ptz-cal-trigger" title="Abs Preview (Screenshot only): drag/pinch with CSS and send one ptz_move_abs on release" aria-pressed="false">Abs Preview</button>
+            <button id="btn-ptz-hw-calibrate" type="button" class="btn-ptz-cal-trigger" title="Auto-Calibrate ONVIF PTZ (Absolute + Velocity)">Calibrate</button>
             <span id="ptz-hw-status-badge" class="ptz-hw-status-badge">Ready</span>
           </div>
         </div>
@@ -1366,7 +1367,7 @@
         </div>
         <div class="ptz-cal-body">
           <p id="ptz-cal-desc" class="ptz-cal-desc">
-            Runs locally over OBS WebSocket (no internet needed, up to 5 min). Point the camera at a still scene with sharp details near the center. It returns to the starting position when finished.
+            Runs locally over OBS WebSocket (no internet needed). Runs Absolute (<code>ptz_move_abs</code>) and Velocity (<code>ptz_move</code>) calibration one by one (up to 5 min each) and saves them to separate OBS slots. Point the camera at a still scene with sharp details near the center. It returns to the starting position when finished.
           </p>
 
           <div id="ptz-cal-progress-wrap" class="ptz-cal-progress-wrap" style="display: none;">

@@ -387,6 +387,7 @@ const el = {
   inputPtzPresetSlot: document.getElementById('input-ptz-preset-slot'),
   ptzSavePresetHelp: document.getElementById('ptz-save-preset-help'),
   btnPtzAutofocus: document.getElementById('btn-ptz-autofocus'),
+  btnPtzHwAbsPreview: document.getElementById('btn-ptz-hw-abs-preview'),
   btnPtzHwCalibrate: document.getElementById('btn-ptz-hw-calibrate'),
   modalPtzCalibrate: document.getElementById('modal-ptz-calibrate'),
   ptzCalModalTitle: document.getElementById('ptz-cal-modal-title'),
@@ -3185,6 +3186,26 @@ function setupEventListeners() {
 
   // Setup Hik-Connect Style 360° Analog Joystick
   setupHikJoystick();
+
+  // Setup ONVIF PTZ Abs Preview toggle (screenshot mode only, default off)
+  if (el.btnPtzHwAbsPreview) {
+    el.btnPtzHwAbsPreview.addEventListener('click', (e) => {
+      e.preventDefault();
+      obsPtzState.absPreviewMode = !obsPtzState.absPreviewMode;
+      saveHwAbsPreviewPref(obsPtzState.absPreviewMode);
+      updateHwAbsPreviewButton();
+      if (!obsPtzState.absPreviewMode) {
+        obsPtzState.absPreviewGesture = null;
+        obsPtzState.absPreviewGen += 1;
+        clearHwAbsPreviewTransform();
+        showPtzBanner('Abs Preview off (using live/throttled control)', false);
+      } else if (!getActiveHwCalibration()?.supportsAbs) {
+        showPtzBanner('Abs Preview enabled — calibrate camera first to activate it', false);
+      } else {
+        showPtzBanner('Abs Preview on (screenshot mode: CSS follow + send on release)', false);
+      }
+    });
+  }
 
   // Setup ONVIF PTZ Auto-Calibration modal controls
   if (el.btnPtzHwCalibrate) {
@@ -6973,6 +6994,7 @@ if (typeof window !== 'undefined' && !window.__obsWebRtcLifecycleBound) {
 // --- obs-ptz (v1.0.0-beta5) Hardware / ONVIF PTZ Adapter ---
 const OBS_PTZ_VENDOR_CANDIDATES = ['obs-ptz', 'ca.secretlab.obs-ptz', 'ptz-controls'];
 const OBS_PTZ_SOURCE_MAP_KEY = 'obs_blade_ptz_hw_map_v1';
+const OBS_PTZ_ABS_PREVIEW_KEY = 'obs_blade_ptz_abs_preview_v1';
 const OBS_PTZ_MOVE_THROTTLE_MS = 120;
 const OBS_PTZ_PREVIEW_POLL_MS = 450;
 
@@ -7044,7 +7066,11 @@ const obsPtzState = {
   lastWheelZoomDir: 0,
   sourceDeviceMap: loadHwSourceDeviceMap(),
   calibrations: {},
+  velCalibrations: {},
   calibrationsLoaded: false,
+  absPreviewMode: loadHwAbsPreviewPref(),
+  absPreviewGesture: null,
+  absPreviewGen: 0,
   calDragState: null,
   calPinchState: null,
   calAbsLastSentAt: 0,
@@ -7104,6 +7130,9 @@ function resetObsPtzState(stopTimers = true) {
   obsPtzState.dragAnchor = null;
   obsPtzState.pinchActive = false;
   obsPtzState.calibrationsLoaded = false;
+  obsPtzState.absPreviewGesture = null;
+  obsPtzState.absPreviewGen += 1;
+  clearHwAbsPreviewTransform();
   obsPtzState.calDragState = null;
   obsPtzState.calPinchState = null;
   obsPtzState.calAbsPending = null;
@@ -7442,6 +7471,14 @@ function populateHwDeviceSelector(preferredSourceName, opts = {}) {
   return matchedId;
 }
 
+function updateHwAbsPreviewButton() {
+  if (!el.btnPtzHwAbsPreview) return;
+  const on = !!obsPtzState.absPreviewMode;
+  el.btnPtzHwAbsPreview.classList.toggle('calibrated', on);
+  el.btnPtzHwAbsPreview.setAttribute('aria-pressed', on ? 'true' : 'false');
+  el.btnPtzHwAbsPreview.textContent = on ? 'Abs Preview: On' : 'Abs Preview';
+}
+
 function updateHwStatusBadge() {
   if (!el.ptzHwStatusBadge) return;
   const dev = obsPtzState.devices.find((d) => d.id === obsPtzState.activeDeviceId);
@@ -7449,10 +7486,19 @@ function updateHwStatusBadge() {
   el.ptzHwStatusBadge.textContent = online ? 'Connected' : 'Offline';
   el.ptzHwStatusBadge.classList.toggle('offline', !online);
   if (el.btnPtzHwCalibrate) {
-    const hasCal = !!getActiveHwCalibration();
+    const hasAbs = !!getActiveHwCalibration();
+    const hasVel = !!getActiveHwVelCalibration();
+    const hasCal = hasAbs || hasVel;
     el.btnPtzHwCalibrate.classList.toggle('calibrated', hasCal);
     el.btnPtzHwCalibrate.textContent = hasCal ? 'Calibrated' : 'Calibrate';
+    const parts = [];
+    if (hasAbs) parts.push('Abs');
+    if (hasVel) parts.push('Vel');
+    el.btnPtzHwCalibrate.title = hasCal
+      ? `Calibrated (${parts.join(' + ')}) — tap to view or re-calibrate`
+      : 'Auto-Calibrate ONVIF PTZ (Absolute + Velocity)';
   }
+  updateHwAbsPreviewButton();
 }
 
 function formatPtzSigned(val, decimals = 3) {
@@ -7495,10 +7541,14 @@ function startHwPreviewPolling() {
       stopHwPreviewPolling(false);
       return;
     }
+    if (obsPtzState.absPreviewGesture) return;
     if (obsPtzState.isPreviewPolling) return;
     obsPtzState.isPreviewPolling = true;
     try {
-      await fetchPtzPreviewFrame(src, true, { width: 640, skipCache: true });
+      await Promise.allSettled([
+        fetchPtzPreviewFrame(src, true, { width: 640, skipCache: true }),
+        fetchHwPtzState(),
+      ]);
     } finally {
       obsPtzState.isPreviewPolling = false;
     }
@@ -7682,9 +7732,50 @@ async function moveHwPtzAbsZoom(zoomVal) {
 
 // --- ONVIF PTZ Local Auto-Calibration (100% LAN, OBS Persistent Data Storage) ---
 const OBS_PTZ_CAL_SLOT = 'obs_blade_ptz_cal_v1';
+const OBS_PTZ_CAL_VEL_SLOT = 'obs_blade_ptz_cal_vel_v1';
 const OBS_PTZ_CAL_REALM = 'OBS_WEBSOCKET_DATA_REALM_GLOBAL';
 const OBS_PTZ_CAL_FALLBACK_KEY = 'obs_blade_ptz_cal_fallback_v1';
-const OBS_PTZ_CAL_MAX_MS = 5 * 60 * 1000;
+const OBS_PTZ_CAL_VEL_FALLBACK_KEY = 'obs_blade_ptz_cal_vel_fallback_v1';
+const OBS_PTZ_CAL_ABS_MAX_MS = 5 * 60 * 1000;
+const OBS_PTZ_CAL_VEL_MAX_MS = 5 * 60 * 1000;
+const OBS_PTZ_CAL_MAX_MS = OBS_PTZ_CAL_ABS_MAX_MS;
+
+function loadHwAbsPreviewPref() {
+  try {
+    return localStorage.getItem(OBS_PTZ_ABS_PREVIEW_KEY) === '1';
+  } catch (_) {
+    return false;
+  }
+}
+
+function saveHwAbsPreviewPref(enabled) {
+  try {
+    localStorage.setItem(OBS_PTZ_ABS_PREVIEW_KEY, enabled ? '1' : '0');
+  } catch (_) {}
+}
+
+function isHwAbsPreviewActive() {
+  return (
+    isHwPtzMode() &&
+    !!obsPtzState.absPreviewMode &&
+    !isPtzWebRtcPlaying() &&
+    !!getActiveHwCalibration()?.supportsAbs
+  );
+}
+
+function applyHwAbsPreviewTransform(g) {
+  if (!el.ptzLiveImg || !g) return;
+  el.ptzLiveImg.style.transition = 'none';
+  el.ptzLiveImg.style.transformOrigin = 'center center';
+  el.ptzLiveImg.style.transform = `translate3d(${Math.round(g.txPx * 10) / 10}px, ${Math.round(g.tyPx * 10) / 10}px, 0) scale(${g.scale.toFixed(4)})`;
+}
+
+function clearHwAbsPreviewTransform() {
+  if (!el.ptzLiveImg) return;
+  el.ptzLiveImg.style.transition = '';
+  el.ptzLiveImg.style.transformOrigin = '';
+  el.ptzLiveImg.style.transform = '';
+}
 
 const ptzCalRuntime = {
   running: false,
@@ -7705,14 +7796,20 @@ function getActiveHwCalibration() {
   return cal && typeof cal === 'object' ? cal : null;
 }
 
-async function loadObsPtzCalibrationsFromObs(force = false) {
-  if (obsPtzState.calibrationsLoaded && !force) return obsPtzState.calibrations;
+function getActiveHwVelCalibration() {
+  const id = obsPtzState.activeDeviceId;
+  if (!id || !obsPtzState.velCalibrations) return null;
+  const cal = obsPtzState.velCalibrations[id];
+  return cal && typeof cal === 'object' ? cal : null;
+}
+
+async function loadObsCalSlot(slotName, fallbackKey) {
   let loaded = null;
   if (state.obsStatus === 'connected' && state.obs?.identified) {
     try {
       const res = await state.obs.call('GetPersistentData', {
         realm: OBS_PTZ_CAL_REALM,
-        slotName: OBS_PTZ_CAL_SLOT,
+        slotName,
       });
       if (res?.slotValue && typeof res.slotValue === 'object') {
         loaded = res.slotValue;
@@ -7721,38 +7818,55 @@ async function loadObsPtzCalibrationsFromObs(force = false) {
         if (parsed && typeof parsed === 'object') loaded = parsed;
       }
     } catch (err) {
-      console.warn('[PTZ Cal] GetPersistentData fallback:', err?.message || err);
+      console.warn(`[PTZ Cal] GetPersistentData(${slotName}) fallback:`, err?.message || err);
     }
   }
   if (!loaded) {
     try {
-      const raw = localStorage.getItem(OBS_PTZ_CAL_FALLBACK_KEY);
+      const raw = localStorage.getItem(fallbackKey);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') loaded = parsed;
       }
     } catch (_) {}
   }
-  obsPtzState.calibrations = loaded && typeof loaded === 'object' ? loaded : {};
+  return loaded && typeof loaded === 'object' ? loaded : {};
+}
+
+async function persistObsCalSlot(slotName, fallbackKey, payload) {
+  try {
+    localStorage.setItem(fallbackKey, JSON.stringify(payload || {}));
+  } catch (_) {}
+  if (state.obsStatus === 'connected' && state.obs?.identified) {
+    await state.obs.call('SetPersistentData', {
+      realm: OBS_PTZ_CAL_REALM,
+      slotName,
+      slotValue: payload || {},
+    });
+    return true;
+  }
+  return false;
+}
+
+async function loadObsPtzCalibrationsFromObs(force = false) {
+  if (obsPtzState.calibrationsLoaded && !force) return obsPtzState.calibrations;
+  const [absMap, velMap] = await Promise.all([
+    loadObsCalSlot(OBS_PTZ_CAL_SLOT, OBS_PTZ_CAL_FALLBACK_KEY),
+    loadObsCalSlot(OBS_PTZ_CAL_VEL_SLOT, OBS_PTZ_CAL_VEL_FALLBACK_KEY),
+  ]);
+  obsPtzState.calibrations = absMap;
+  obsPtzState.velCalibrations = velMap;
   obsPtzState.calibrationsLoaded = true;
   updateHwStatusBadge();
   return obsPtzState.calibrations;
 }
 
 async function persistObsPtzCalibrationsMap() {
-  const payload = obsPtzState.calibrations || {};
-  try {
-    localStorage.setItem(OBS_PTZ_CAL_FALLBACK_KEY, JSON.stringify(payload));
-  } catch (_) {}
-  if (state.obsStatus === 'connected' && state.obs?.identified) {
-    await state.obs.call('SetPersistentData', {
-      realm: OBS_PTZ_CAL_REALM,
-      slotName: OBS_PTZ_CAL_SLOT,
-      slotValue: payload,
-    });
-    return true;
-  }
-  return false;
+  return persistObsCalSlot(OBS_PTZ_CAL_SLOT, OBS_PTZ_CAL_FALLBACK_KEY, obsPtzState.calibrations || {});
+}
+
+async function persistObsPtzVelCalibrationsMap() {
+  return persistObsCalSlot(OBS_PTZ_CAL_VEL_SLOT, OBS_PTZ_CAL_VEL_FALLBACK_KEY, obsPtzState.velCalibrations || {});
 }
 
 function calLerp(a, b, t) {
@@ -7852,6 +7966,79 @@ async function flushHwAbsMoveQueue() {
   } finally {
     obsPtzState.calAbsInFlight = false;
   }
+}
+
+async function commitHwAbsPreviewGesture() {
+  const g = obsPtzState.absPreviewGesture;
+  obsPtzState.absPreviewGesture = null;
+  if (!g) return;
+
+  const src = activePtzSession?.sourceName;
+  const cal = getActiveHwCalibration();
+  const payload = {};
+  if (g.panChanged) payload.pan = Math.max(-1, Math.min(1, Number(g.targetPan.toFixed(5))));
+  if (g.tiltChanged) payload.tilt = Math.max(-1, Math.min(1, Number(g.targetTilt.toFixed(5))));
+  if (g.zoomChanged) payload.zoom = Math.max(0, Math.min(1, Number(g.targetZoom.toFixed(5))));
+
+  if (!Object.keys(payload).length || !obsPtzState.available || !obsPtzState.activeDeviceId || !src) {
+    clearHwAbsPreviewTransform();
+    return;
+  }
+
+  const gen = ++obsPtzState.absPreviewGen;
+  try {
+    await callObsPtzVendorFallback(
+      'absReqName',
+      ['ptz_move_abs', 'ptz_set_position'],
+      buildHwDevicePayload(obsPtzState.activeDeviceId, payload)
+    );
+    if (payload.pan != null) obsPtzState.position.pan = payload.pan;
+    if (payload.tilt != null) obsPtzState.position.tilt = payload.tilt;
+    if (payload.zoom != null) obsPtzState.position.zoom = payload.zoom;
+    updateHwPositionReadout();
+  } catch (err) {
+    console.warn('[obs-ptz Abs Preview Move Failed]', err?.message || err);
+    if (gen === obsPtzState.absPreviewGen && !obsPtzState.absPreviewGesture) {
+      clearHwAbsPreviewTransform();
+    }
+    return;
+  }
+
+  const waitMs = Math.min(1800, Math.max(350, Math.round((cal?.settleMs || 700) * 0.85)));
+  await calSleep(waitMs);
+  if (gen !== obsPtzState.absPreviewGen || obsPtzState.absPreviewGesture) return;
+  if (!isHwPtzMode() || activePtzSession?.sourceName !== src || isPtzWebRtcPlaying()) {
+    clearHwAbsPreviewTransform();
+    return;
+  }
+
+  try {
+    const res = await state.obs.call('GetSourceScreenshot', {
+      sourceName: src,
+      imageFormat: 'jpg',
+      imageWidth: 640,
+    });
+    if (gen !== obsPtzState.absPreviewGen || obsPtzState.absPreviewGesture) return;
+    if (res?.imageData && el.ptzLiveImg) {
+      const preload = new Image();
+      preload.src = res.imageData;
+      try {
+        await preload.decode();
+      } catch (_) {}
+      if (gen !== obsPtzState.absPreviewGen || obsPtzState.absPreviewGesture) return;
+      el.ptzLiveImg.src = res.imageData;
+      el.ptzLiveImg.style.display = 'block';
+      if (el.ptzPreviewFallback) el.ptzPreviewFallback.style.display = 'none';
+      clearHwAbsPreviewTransform();
+    } else {
+      clearHwAbsPreviewTransform();
+    }
+  } catch (_) {
+    if (gen === obsPtzState.absPreviewGen && !obsPtzState.absPreviewGesture) {
+      clearHwAbsPreviewTransform();
+    }
+  }
+  stopHwPreviewPolling(true);
 }
 
 function calSleep(ms) {
@@ -8179,30 +8366,133 @@ function setPtzCalUiProgress(phase, pct) {
   if (el.ptzCalProgressFill) el.ptzCalProgressFill.style.width = `${p}%`;
 }
 
-function renderPtzCalSummary(cal) {
-  if (!el.ptzCalSummary || !cal) return;
+async function calSleepCancelable(ms) {
+  const end = Date.now() + Math.max(0, ms);
+  while (Date.now() < end) {
+    if (ptzCalRuntime.cancelRequested) throw new Error('__CAL_CANCELED__');
+    await calSleep(Math.min(100, end - Date.now()));
+  }
+}
+
+async function calSendVelStop(deviceId) {
+  try {
+    await callObsPtzVendorFallback(
+      'moveReqName',
+      ['ptz_move', 'ptz_pantilt'],
+      buildHwDevicePayload(deviceId, { pan: 0, tilt: 0, zoom: 0 })
+    );
+  } catch (_) {
+    try {
+      await callObsPtzVendorFallback(
+        'stopReqName',
+        ['ptz_stop', 'stop'],
+        buildHwDevicePayload(deviceId)
+      );
+    } catch (__) {}
+  }
+}
+
+async function calPulseVelAndWait(sourceName, deviceId, vel, durationMs, startTimeMs, maxBudgetMs, minSettleWaitMs = 280, maxSettleMs = 4000) {
+  const payload = {
+    pan: Math.max(-1, Math.min(1, Number((vel.pan || 0).toFixed(3)))),
+    tilt: Math.max(-1, Math.min(1, Number((vel.tilt || 0).toFixed(3)))),
+    zoom: Math.max(-1, Math.min(1, Number((vel.zoom || 0).toFixed(3)))),
+  };
+  await callObsPtzVendorFallback(
+    'moveReqName',
+    ['ptz_move', 'ptz_pantilt'],
+    buildHwDevicePayload(deviceId, payload)
+  );
+  const tPulseStart = Date.now();
+  await calSleepCancelable(durationMs);
+  await calSendVelStop(deviceId);
+  const tStop = Date.now();
+  await calSleepCancelable(minSettleWaitMs);
+
+  let prev = await grabCalGrayFrame(sourceName, 320);
+  let stableCount = 0;
+  let lastFrame = prev;
+  while (Date.now() - tStop < maxSettleMs) {
+    if (ptzCalRuntime.cancelRequested) throw new Error('__CAL_CANCELED__');
+    if (Date.now() - startTimeMs > maxBudgetMs) break;
+    await calSleep(250);
+    const cur = await grabCalGrayFrame(sourceName, 320);
+    const mad = calFrameMad(prev, cur);
+    prev = cur;
+    lastFrame = cur;
+    if (mad < 1.35) {
+      stableCount++;
+      if (stableCount >= 2) break;
+    } else {
+      stableCount = 0;
+    }
+  }
+  await fetchHwPtzState().catch(() => {});
+  return {
+    frame: lastFrame,
+    settleMs: Date.now() - tStop,
+    durationMs: tStop - tPulseStart,
+    pos: { ...obsPtzState.position },
+  };
+}
+
+function renderPtzCalSummary(absCal, velCal, absErr = '', velErr = '') {
+  if (!el.ptzCalSummary) return;
   const row = (label, val) =>
     `<div class="ptz-cal-row"><span class="ptz-cal-row-label">${escapeHtml(label)}</span><span class="ptz-cal-row-val">${escapeHtml(val)}</span></div>`;
-  const maxMag = Array.isArray(cal.zoomCurve) && cal.zoomCurve.length
-    ? `${cal.zoomCurve[cal.zoomCurve.length - 1].mag.toFixed(1)}x`
-    : 'n/a';
-  const ptLine = (cal.panTiltCurve || [])
-    .map((p) => `Z${p.z.toFixed(2)}: ${p.panPerW.toFixed(3)}/${p.tiltPerH.toFixed(3)}`)
-    .join(', ');
-  const rows = [
-    row('ptz_move_abs', cal.supportsAbs ? 'Supported' : 'Not working'),
-    row('Settle Latency', `${cal.settleMs} ms`),
-    row('Axis Signs (P / T)', `${cal.panScreenSign > 0 ? '+' : '-'}1 / ${cal.tiltScreenSign > 0 ? '+' : '-'}1`),
-    row('Deadband P / T / Z', `${cal.deadbandPan} / ${cal.deadbandTilt} / ${cal.deadbandZoom}`),
-    row('Backlash P / T', `${(cal.backlashPanPct || 0).toFixed(1)}% / ${(cal.backlashTiltPct || 0).toFixed(1)}%`),
-    row('Optical Zoom Range', `1.0x – ${maxMag} (${(cal.zoomCurve || []).length} pts)`),
-    row('Pan/Tilt per Screen', ptLine || 'n/a'),
-    row('Avg Match Confidence', `${Math.round((cal.avgConfidence || 0) * 100)}%`),
-  ];
-  if (cal.quirks && cal.quirks.length) {
-    rows.push(row('Quirks', cal.quirks.join('; ')));
+  const heading = (title) => `<div class="ptz-cal-section-title">${escapeHtml(title)}</div>`;
+  const lines = [];
+
+  lines.push(heading(`Absolute (ptz_move_abs) — ${OBS_PTZ_CAL_SLOT}`));
+  if (absCal) {
+    const maxMag = Array.isArray(absCal.zoomCurve) && absCal.zoomCurve.length
+      ? `${absCal.zoomCurve[absCal.zoomCurve.length - 1].mag.toFixed(1)}x`
+      : 'n/a';
+    const ptLine = (absCal.panTiltCurve || [])
+      .map((p) => `Z${p.z.toFixed(2)}: ${p.panPerW.toFixed(3)}/${p.tiltPerH.toFixed(3)}`)
+      .join(', ');
+    lines.push(row('Status', absCal.supportsAbs ? 'Supported' : 'Not working'));
+    lines.push(row('Settle Latency', `${absCal.settleMs} ms`));
+    lines.push(row('Axis Signs (P / T)', `${absCal.panScreenSign > 0 ? '+' : '-'}1 / ${absCal.tiltScreenSign > 0 ? '+' : '-'}1`));
+    lines.push(row('Deadband P / T / Z', `${absCal.deadbandPan} / ${absCal.deadbandTilt} / ${absCal.deadbandZoom}`));
+    lines.push(row('Backlash P / T', `${(absCal.backlashPanPct || 0).toFixed(1)}% / ${(absCal.backlashTiltPct || 0).toFixed(1)}%`));
+    lines.push(row('Optical Zoom Range', `1.0x – ${maxMag} (${(absCal.zoomCurve || []).length} pts)`));
+    lines.push(row('Pan/Tilt per Screen', ptLine || 'n/a'));
+    lines.push(row('Avg Match Confidence', `${Math.round((absCal.avgConfidence || 0) * 100)}%`));
+    if (absCal.quirks && absCal.quirks.length) {
+      lines.push(row('Quirks', absCal.quirks.join('; ')));
+    }
+  } else {
+    lines.push(row('Status', absErr || 'Not calibrated yet'));
   }
-  el.ptzCalSummary.innerHTML = rows.join('');
+
+  lines.push(heading(`Velocity (ptz_move) — ${OBS_PTZ_CAL_VEL_SLOT}`));
+  if (velCal) {
+    const pCurve = (velCal.panSpeedCurve || [])
+      .map((p) => `${p.speed.toFixed(2)}→${p.screensPerSec.toFixed(2)}/s`)
+      .join(', ');
+    const tCurve = (velCal.tiltSpeedCurve || [])
+      .map((p) => `${p.speed.toFixed(2)}→${p.screensPerSec.toFixed(2)}/s`)
+      .join(', ');
+    const zCurve = (velCal.zoomSpeedCurve || [])
+      .map((p) => `${p.speed.toFixed(2)}→${p.magPerSec.toFixed(2)}x/s`)
+      .join(', ');
+    lines.push(row('Status', velCal.supportsVelocity ? 'Supported' : 'Not working'));
+    lines.push(row('Stop/Coast Settle', `${velCal.settleMs} ms`));
+    lines.push(row('Axis Signs (P / T)', `${velCal.panScreenSign > 0 ? '+' : '-'}1 / ${velCal.tiltScreenSign > 0 ? '+' : '-'}1`));
+    lines.push(row('Min Speed P / T / Z', `${velCal.deadbandPanSpeed} / ${velCal.deadbandTiltSpeed} / ${velCal.deadbandZoomSpeed}`));
+    lines.push(row('Pan Speed Curve', pCurve || 'n/a'));
+    lines.push(row('Tilt Speed Curve', tCurve || 'n/a'));
+    lines.push(row('Zoom Speed Curve', zCurve || 'n/a'));
+    lines.push(row('Avg Match Confidence', `${Math.round((velCal.avgConfidence || 0) * 100)}%`));
+    if (velCal.quirks && velCal.quirks.length) {
+      lines.push(row('Quirks', velCal.quirks.join('; ')));
+    }
+  } else {
+    lines.push(row('Status', velErr || 'Not calibrated yet'));
+  }
+
+  el.ptzCalSummary.innerHTML = lines.join('');
   el.ptzCalSummary.style.display = 'flex';
 }
 
@@ -8212,15 +8502,17 @@ function openPtzCalModal() {
   if (el.ptzCalError) el.ptzCalError.style.display = 'none';
   if (el.ptzCalProgressWrap) el.ptzCalProgressWrap.style.display = 'none';
   if (el.btnPtzCalSave) el.btnPtzCalSave.style.display = 'none';
+  const existingAbs = getActiveHwCalibration();
+  const existingVel = getActiveHwVelCalibration();
+  const hasAny = !!(existingAbs || existingVel);
   if (el.btnPtzCalStart) {
     el.btnPtzCalStart.style.display = '';
     el.btnPtzCalStart.disabled = false;
-    el.btnPtzCalStart.textContent = getActiveHwCalibration() ? 'Re-Calibrate' : 'Start Calibration';
+    el.btnPtzCalStart.textContent = hasAny ? 'Re-Calibrate' : 'Start Calibration';
   }
   if (el.btnPtzCalCancel) el.btnPtzCalCancel.textContent = 'Close';
-  const existing = getActiveHwCalibration();
-  if (existing) {
-    renderPtzCalSummary(existing);
+  if (hasAny) {
+    renderPtzCalSummary(existingAbs, existingVel);
     if (el.btnPtzCalDelete) el.btnPtzCalDelete.style.display = '';
   } else {
     if (el.ptzCalSummary) el.ptzCalSummary.style.display = 'none';
@@ -8247,16 +8539,29 @@ function cancelObsPtzCalibration() {
 }
 
 async function savePendingObsPtzCalibration() {
-  if (!ptzCalRuntime.pendingResult || !obsPtzState.activeDeviceId) return;
+  const pending = ptzCalRuntime.pendingResult;
+  if (!pending || !obsPtzState.activeDeviceId) return;
   const devId = obsPtzState.activeDeviceId;
-  obsPtzState.calibrations[devId] = ptzCalRuntime.pendingResult;
+  const savedNames = [];
+  let savedToObs = true;
   try {
-    const savedToObs = await persistObsPtzCalibrationsMap();
+    if (pending.abs) {
+      obsPtzState.calibrations[devId] = pending.abs;
+      const ok = await persistObsPtzCalibrationsMap();
+      savedToObs = savedToObs && ok;
+      savedNames.push('Abs');
+    }
+    if (pending.vel) {
+      obsPtzState.velCalibrations[devId] = pending.vel;
+      const ok = await persistObsPtzVelCalibrationsMap();
+      savedToObs = savedToObs && ok;
+      savedNames.push('Vel');
+    }
     updateHwStatusBadge();
     showPtzBanner(
       savedToObs
-        ? '✓ Calibration saved to OBS persistent_data.json'
-        : '✓ Calibration saved locally (OBS offline)',
+        ? `✓ Saved ${savedNames.join(' + ')} calibration to separate OBS slots`
+        : `✓ Saved ${savedNames.join(' + ')} calibration locally (OBS offline)`,
       false
     );
     closePtzCalModal();
@@ -8272,19 +8577,382 @@ async function deleteActiveObsPtzCalibration() {
   const devId = obsPtzState.activeDeviceId;
   if (!devId) return;
   delete obsPtzState.calibrations[devId];
+  delete obsPtzState.velCalibrations[devId];
   try {
-    await persistObsPtzCalibrationsMap();
+    await Promise.all([
+      persistObsPtzCalibrationsMap(),
+      persistObsPtzVelCalibrationsMap(),
+    ]);
   } catch (_) {}
   updateHwStatusBadge();
-  showPtzBanner('Removed saved camera calibration', false);
+  showPtzBanner('Removed saved Abs & Velocity calibrations', false);
   closePtzCalModal();
+}
+
+async function runObsPtzAbsCalibrationPhase(sourceName, deviceId, startPos, startedAt) {
+  const confidences = [];
+  const quirks = [];
+  const baseFrame = await grabCalGrayFrame(sourceName, 320);
+  if (baseFrame.std < 8) {
+    throw new Error('Scene has very low contrast/detail. Point camera at a textured still scene.');
+  }
+
+  // 1. Probe ptz_move_abs support, settle latency & pan axis sign
+  setPtzCalUiProgress('[Abs 1/2] Testing ptz_move_abs & pan direction...', 5);
+  const panDir = startPos.pan > 0.7 ? -1 : 1;
+  let panProbeDelta = 0.04;
+  let probeRes = await calMoveAbsAndWait(
+    sourceName,
+    { pan: startPos.pan + panDir * panProbeDelta, tilt: startPos.tilt, zoom: startPos.zoom },
+    startedAt
+  );
+  let panShift = findCalTemplateShift(baseFrame, probeRes.frame);
+  if (Math.abs(panShift.dxNorm) < 0.01 || panShift.confidence < 0.4) {
+    panProbeDelta = 0.08;
+    probeRes = await calMoveAbsAndWait(
+      sourceName,
+      { pan: startPos.pan + panDir * panProbeDelta, tilt: startPos.tilt, zoom: startPos.zoom },
+      startedAt
+    );
+    panShift = findCalTemplateShift(baseFrame, probeRes.frame);
+  }
+  if (Math.abs(panShift.dxNorm) < 0.008 || panShift.confidence < 0.35) {
+    throw new Error('ptz_move_abs did not produce a measurable image shift (unsupported or blank scene).');
+  }
+  const settleMs = Math.max(400, probeRes.settleMs);
+  confidences.push(panShift.confidence);
+  const panScreenSign = (panDir * panShift.dxNorm) > 0 ? 1 : -1;
+
+  // 2. Return & probe tilt axis sign
+  setPtzCalUiProgress('[Abs 1/2] Testing tilt direction...', 9);
+  const homeFrame1 = (await calMoveAbsAndWait(sourceName, startPos, startedAt)).frame;
+  const tiltDir = startPos.tilt > 0.7 ? -1 : 1;
+  const tiltProbeRes = await calMoveAbsAndWait(
+    sourceName,
+    { pan: startPos.pan, tilt: startPos.tilt + tiltDir * 0.04, zoom: startPos.zoom },
+    startedAt
+  );
+  const tiltShift = findCalTemplateShift(homeFrame1, tiltProbeRes.frame);
+  if (tiltShift.confidence >= 0.35) confidences.push(tiltShift.confidence);
+  const tiltScreenSign = Math.abs(tiltShift.dyNorm) >= 0.005
+    ? ((tiltDir * tiltShift.dyNorm) > 0 ? 1 : -1)
+    : 1;
+
+  // 3. Deadband tests (minimum effective delta)
+  const testSteps = [0.001, 0.002, 0.004, 0.008, 0.015, 0.025, 0.04];
+  const measureAxisDeadband = async (axis, pctBase) => {
+    let detected = 0.04;
+    for (let i = 0; i < testSteps.length; i++) {
+      if (Date.now() - startedAt > OBS_PTZ_CAL_ABS_MAX_MS) break;
+      const d = testSteps[i];
+      setPtzCalUiProgress(`[Abs 1/2] Checking ${axis} deadband (${d})...`, pctBase + i * 0.7);
+      const refRes = await calMoveAbsAndWait(sourceName, startPos, startedAt, 300, 3200);
+      const target = { ...startPos };
+      if (axis === 'pan') target.pan = startPos.pan + (startPos.pan > 0.8 ? -d : d);
+      else if (axis === 'tilt') target.tilt = startPos.tilt + (startPos.tilt > 0.8 ? -d : d);
+      else target.zoom = startPos.zoom + (startPos.zoom > 0.8 ? -d : d);
+      const mvRes = await calMoveAbsAndWait(sourceName, target, startedAt, 300, 3200);
+      if (axis === 'zoom') {
+        const zs = estimateCalZoomScale(refRes.frame, mvRes.frame);
+        if (zs.confidence >= 0.45 && Math.abs(zs.scale - 1.0) >= 0.018) {
+          detected = d;
+          break;
+        }
+      } else {
+        const sh = findCalTemplateShift(refRes.frame, mvRes.frame);
+        const moved = axis === 'pan' ? Math.abs(sh.dxNorm) : Math.abs(sh.dyNorm);
+        if (sh.confidence >= 0.4 && moved >= 0.006) {
+          detected = d;
+          break;
+        }
+      }
+    }
+    if (detected >= 0.015) quirks.push(`large ${axis} deadband (${detected})`);
+    return detected;
+  };
+
+  const deadbandPan = await measureAxisDeadband('pan', 11);
+  const deadbandTilt = await measureAxisDeadband('tilt', 16);
+  const deadbandZoom = await measureAxisDeadband('zoom', 21);
+
+  // 4. Backlash / round-trip test (Pan & Tilt)
+  setPtzCalUiProgress('[Abs 1/2] Measuring pan & tilt backlash...', 26);
+  const blBaseRes = await calMoveAbsAndWait(sourceName, startPos, startedAt);
+  const blPanStep = Math.max(0.03, deadbandPan * 3);
+  await calMoveAbsAndWait(sourceName, { ...startPos, pan: startPos.pan + panDir * blPanStep }, startedAt);
+  const blPanRet = await calMoveAbsAndWait(sourceName, startPos, startedAt);
+  const blPanErr = findCalTemplateShift(blBaseRes.frame, blPanRet.frame);
+  const backlashPanPct = blPanErr.confidence >= 0.4 ? Math.abs(blPanErr.dxNorm) * 100 : 0;
+
+  const blTiltStep = Math.max(0.03, deadbandTilt * 3);
+  await calMoveAbsAndWait(sourceName, { ...startPos, tilt: startPos.tilt + tiltDir * blTiltStep }, startedAt);
+  const blTiltRet = await calMoveAbsAndWait(sourceName, startPos, startedAt);
+  const blTiltErr = findCalTemplateShift(blBaseRes.frame, blTiltRet.frame);
+  const backlashTiltPct = blTiltErr.confidence >= 0.4 ? Math.abs(blTiltErr.dyNorm) * 100 : 0;
+  if (backlashPanPct > 2 || backlashTiltPct > 2) quirks.push('noticeable backlash');
+
+  // 5. Dense Zoom Magnification Curve (0.0 -> 1.0 with auto-bisection if jump > 1.85x)
+  setPtzCalUiProgress('[Abs 1/2] Building zoom magnification curve...', 29);
+  const zoomCurve = [];
+  const targetZoomStops = [0.0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.74, 0.85, 0.93, 1.0];
+  let zPrevRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: 0.0 }, startedAt, 450, 5000);
+  let cumMag = 1.0;
+  zoomCurve.push({ z: 0.0, mag: 1.0 });
+
+  const queue = targetZoomStops.slice(1);
+  while (queue.length > 0 && Date.now() - startedAt < OBS_PTZ_CAL_ABS_MAX_MS) {
+    const zNext = queue.shift();
+    const prevZ = zoomCurve[zoomCurve.length - 1].z;
+    if (zNext <= prevZ + 0.005) continue;
+    setPtzCalUiProgress(`[Abs 1/2] Zoom curve Z=${zNext.toFixed(2)}...`, 29 + zNext * 11);
+    const nextRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: zNext }, startedAt, 400, 4500);
+    const est = estimateCalZoomScale(zPrevRes.frame, nextRes.frame);
+    if ((est.scale > 1.85 || est.confidence < 0.48) && zNext - prevZ > 0.05) {
+      const midZ = Number(((prevZ + zNext) / 2).toFixed(3));
+      queue.unshift(midZ, zNext);
+      continue;
+    }
+    if (est.confidence >= 0.38 && est.scale >= 0.97) {
+      cumMag *= Math.max(1.0, est.scale);
+      confidences.push(est.confidence);
+    }
+    zoomCurve.push({ z: Number(zNext.toFixed(3)), mag: Number(cumMag.toFixed(3)) });
+    zPrevRes = nextRes;
+  }
+
+  // 6. Pan & Tilt sensitivity per screen at 4 zoom stops
+  const ptStops = [0.0, 0.33, 0.66, 1.0];
+  const panTiltCurve = [];
+  for (let i = 0; i < ptStops.length; i++) {
+    if (Date.now() - startedAt > OBS_PTZ_CAL_ABS_MAX_MS) break;
+    const z = ptStops[i];
+    const magHere = interpolateCalCurve(zoomCurve, 'z', 'mag', z) || 1.0;
+    const approxStep = Math.max(deadbandPan * 1.5, Math.min(0.08, 0.05 / Math.sqrt(magHere)));
+    setPtzCalUiProgress(`[Abs 1/2] Pan/tilt scale at Z=${z.toFixed(2)}...`, 41 + i * 2);
+    const zBase = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: z }, startedAt, 400, 4500);
+
+    const pTarget = startPos.pan + (startPos.pan > 0.6 ? -approxStep : approxStep);
+    const pRes = await calMoveAbsAndWait(sourceName, { pan: pTarget, tilt: startPos.tilt, zoom: z }, startedAt, 350, 4200);
+    const pSh = findCalTemplateShift(zBase.frame, pRes.frame);
+    const panPerW = pSh.confidence >= 0.4 && Math.abs(pSh.dxNorm) > 0.008
+      ? Math.abs(pTarget - startPos.pan) / Math.abs(pSh.dxNorm)
+      : null;
+    if (pSh.confidence >= 0.4) confidences.push(pSh.confidence);
+
+    const tBase = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: z }, startedAt, 350, 4200);
+    const tStep = Math.max(deadbandTilt * 1.5, approxStep);
+    const tTarget = startPos.tilt + (startPos.tilt > 0.6 ? -tStep : tStep);
+    const tRes = await calMoveAbsAndWait(sourceName, { pan: startPos.pan, tilt: tTarget, zoom: z }, startedAt, 350, 4200);
+    const tSh = findCalTemplateShift(tBase.frame, tRes.frame);
+    const tiltPerH = tSh.confidence >= 0.4 && Math.abs(tSh.dyNorm) > 0.008
+      ? Math.abs(tTarget - startPos.tilt) / Math.abs(tSh.dyNorm)
+      : null;
+    if (tSh.confidence >= 0.4) confidences.push(tSh.confidence);
+
+    if (panPerW != null || tiltPerH != null) {
+      panTiltCurve.push({
+        z,
+        panPerW: Number((panPerW || (tiltPerH ? tiltPerH * 1.25 : 0.25)).toFixed(4)),
+        tiltPerH: Number((tiltPerH || (panPerW ? panPerW * 0.75 : 0.18)).toFixed(4)),
+      });
+    }
+  }
+
+  const avgConfidence = confidences.length
+    ? confidences.reduce((a, b) => a + b, 0) / confidences.length
+    : 0;
+
+  return {
+    version: 1,
+    mode: 'abs',
+    deviceId,
+    sourceName,
+    calibratedAt: new Date().toISOString(),
+    supportsAbs: true,
+    settleMs: Math.round(settleMs),
+    panScreenSign,
+    tiltScreenSign,
+    deadbandPan,
+    deadbandTilt,
+    deadbandZoom,
+    backlashPanPct: Number(backlashPanPct.toFixed(2)),
+    backlashTiltPct: Number(backlashTiltPct.toFixed(2)),
+    zoomCurve,
+    panTiltCurve,
+    avgConfidence: Number(avgConfidence.toFixed(3)),
+    quirks,
+  };
+}
+
+async function runObsPtzVelCalibrationPhase(sourceName, deviceId, startPos, hasAbsReturn, startedAt) {
+  const confidences = [];
+  const quirks = [];
+  const settleSamples = [];
+  let altSign = 1;
+
+  const resetToCenter = async () => {
+    if (hasAbsReturn) {
+      return calMoveAbsAndWait(sourceName, startPos, startedAt, 320, 4200);
+    }
+    const f = await grabCalGrayFrame(sourceName, 320);
+    return { frame: f, settleMs: 0 };
+  };
+
+  // 1. Axis sign probe & stop/coast settle latency
+  setPtzCalUiProgress('[Vel 2/2] Testing velocity pan direction...', 53);
+  const pBase = await resetToCenter();
+  const pProbe = await calPulseVelAndWait(sourceName, deviceId, { pan: 0.45, tilt: 0, zoom: 0 }, 500, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+  const pShift = findCalTemplateShift(pBase.frame, pProbe.frame);
+  if (Math.abs(pShift.dxNorm) < 0.008 || pShift.confidence < 0.35) {
+    throw new Error('Velocity pan command (ptz_move) did not produce a measurable image shift.');
+  }
+  const panScreenSign = pShift.dxNorm > 0 ? 1 : -1;
+  confidences.push(pShift.confidence);
+  settleSamples.push(pProbe.settleMs);
+  if (!hasAbsReturn) {
+    await calPulseVelAndWait(sourceName, deviceId, { pan: -0.45, tilt: 0, zoom: 0 }, 500, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+  }
+
+  setPtzCalUiProgress('[Vel 2/2] Testing velocity tilt direction...', 58);
+  const tBase = await resetToCenter();
+  const tProbe = await calPulseVelAndWait(sourceName, deviceId, { pan: 0, tilt: 0.45, zoom: 0 }, 500, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+  const tShift = findCalTemplateShift(tBase.frame, tProbe.frame);
+  if (tShift.confidence >= 0.35) confidences.push(tShift.confidence);
+  settleSamples.push(tProbe.settleMs);
+  const tiltScreenSign = Math.abs(tShift.dyNorm) >= 0.005 ? (tShift.dyNorm > 0 ? 1 : -1) : 1;
+  if (!hasAbsReturn) {
+    await calPulseVelAndWait(sourceName, deviceId, { pan: 0, tilt: -0.45, zoom: 0 }, 500, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+  }
+
+  // 2. Minimum effective speed deadbands
+  const speedSteps = [0.05, 0.1, 0.15, 0.22, 0.3, 0.4, 0.55];
+  const measureVelDeadband = async (axis, pctBase) => {
+    let detected = 0.55;
+    for (let i = 0; i < speedSteps.length; i++) {
+      if (Date.now() - startedAt > OBS_PTZ_CAL_VEL_MAX_MS) break;
+      const spd = speedSteps[i];
+      const dir = hasAbsReturn ? 1 : altSign;
+      altSign *= -1;
+      setPtzCalUiProgress(`[Vel 2/2] Checking ${axis} min speed (${spd})...`, pctBase + i * 0.9);
+      const ref = await resetToCenter();
+      const vel = axis === 'pan' ? { pan: dir * spd } : axis === 'tilt' ? { tilt: dir * spd } : { zoom: dir * spd };
+      const mv = await calPulseVelAndWait(sourceName, deviceId, vel, 480, startedAt, OBS_PTZ_CAL_VEL_MAX_MS, 250, 3200);
+      if (axis === 'zoom') {
+        const zs = dir > 0 ? estimateCalZoomScale(ref.frame, mv.frame) : estimateCalZoomScale(mv.frame, ref.frame);
+        if (zs.confidence >= 0.45 && Math.abs(zs.scale - 1.0) >= 0.018) {
+          detected = spd;
+          break;
+        }
+      } else {
+        const sh = findCalTemplateShift(ref.frame, mv.frame);
+        const moved = axis === 'pan' ? Math.abs(sh.dxNorm) : Math.abs(sh.dyNorm);
+        if (sh.confidence >= 0.4 && moved >= 0.006) {
+          detected = spd;
+          break;
+        }
+      }
+    }
+    if (detected >= 0.22) quirks.push(`high ${axis} min speed (${detected})`);
+    return detected;
+  };
+
+  const deadbandPanSpeed = await measureVelDeadband('pan', 61);
+  const deadbandTiltSpeed = await measureVelDeadband('tilt', 68);
+  const deadbandZoomSpeed = await measureVelDeadband('zoom', 75);
+
+  // 3. Speed curves (screens/sec for pan/tilt, mag/sec for zoom)
+  const curveSpeeds = [0.2, 0.4, 0.65, 0.9];
+  const panSpeedCurve = [];
+  const tiltSpeedCurve = [];
+  for (let i = 0; i < curveSpeeds.length; i++) {
+    if (Date.now() - startedAt > OBS_PTZ_CAL_VEL_MAX_MS) break;
+    const spd = curveSpeeds[i];
+    const pulseMs = spd >= 0.65 ? 360 : 500;
+    const dir = hasAbsReturn ? 1 : (i % 2 === 0 ? 1 : -1);
+
+    setPtzCalUiProgress(`[Vel 2/2] Measuring pan speed ${spd.toFixed(2)}...`, 82 + i * 2.2);
+    const pr = await resetToCenter();
+    const pm = await calPulseVelAndWait(sourceName, deviceId, { pan: dir * spd }, pulseMs, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+    const ps = findCalTemplateShift(pr.frame, pm.frame);
+    settleSamples.push(pm.settleMs);
+    if (ps.confidence >= 0.38 && Math.abs(ps.dxNorm) > 0.005) {
+      confidences.push(ps.confidence);
+      panSpeedCurve.push({
+        speed: spd,
+        screensPerSec: Number((Math.abs(ps.dxNorm) / Math.max(0.1, pm.durationMs / 1000)).toFixed(3)),
+      });
+    }
+
+    setPtzCalUiProgress(`[Vel 2/2] Measuring tilt speed ${spd.toFixed(2)}...`, 83 + i * 2.2);
+    const tr = await resetToCenter();
+    const tm = await calPulseVelAndWait(sourceName, deviceId, { tilt: dir * spd }, pulseMs, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+    const ts = findCalTemplateShift(tr.frame, tm.frame);
+    settleSamples.push(tm.settleMs);
+    if (ts.confidence >= 0.38 && Math.abs(ts.dyNorm) > 0.005) {
+      confidences.push(ts.confidence);
+      tiltSpeedCurve.push({
+        speed: spd,
+        screensPerSec: Number((Math.abs(ts.dyNorm) / Math.max(0.1, tm.durationMs / 1000)).toFixed(3)),
+      });
+    }
+  }
+
+  const zoomSpeedCurve = [];
+  const zoomSpeeds = [0.25, 0.5, 0.8];
+  for (let i = 0; i < zoomSpeeds.length; i++) {
+    if (Date.now() - startedAt > OBS_PTZ_CAL_VEL_MAX_MS) break;
+    const spd = zoomSpeeds[i];
+    const pulseMs = spd >= 0.65 ? 420 : 580;
+    setPtzCalUiProgress(`[Vel 2/2] Measuring zoom speed ${spd.toFixed(2)}...`, 92 + i * 2.5);
+    const zr = await resetToCenter();
+    const zm = await calPulseVelAndWait(sourceName, deviceId, { zoom: spd }, pulseMs, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+    const zs = estimateCalZoomScale(zr.frame, zm.frame);
+    settleSamples.push(zm.settleMs);
+    if (zs.confidence >= 0.4 && zs.scale >= 1.01) {
+      confidences.push(zs.confidence);
+      zoomSpeedCurve.push({
+        speed: spd,
+        magPerSec: Number(((zs.scale - 1.0) / Math.max(0.1, zm.durationMs / 1000)).toFixed(3)),
+      });
+    }
+    if (!hasAbsReturn) {
+      await calPulseVelAndWait(sourceName, deviceId, { zoom: -spd }, pulseMs, startedAt, OBS_PTZ_CAL_VEL_MAX_MS);
+    }
+  }
+
+  const settleMs = settleSamples.length
+    ? Math.round(settleSamples.reduce((a, b) => a + b, 0) / settleSamples.length)
+    : 500;
+  if (settleMs > 1200) quirks.push(`slow stop/coast (${settleMs}ms)`);
+  const avgConfidence = confidences.length
+    ? confidences.reduce((a, b) => a + b, 0) / confidences.length
+    : 0;
+
+  return {
+    version: 1,
+    mode: 'velocity',
+    deviceId,
+    sourceName,
+    calibratedAt: new Date().toISOString(),
+    supportsVelocity: true,
+    settleMs,
+    panScreenSign,
+    tiltScreenSign,
+    deadbandPanSpeed,
+    deadbandTiltSpeed,
+    deadbandZoomSpeed,
+    panSpeedCurve,
+    tiltSpeedCurve,
+    zoomSpeedCurve,
+    avgConfidence: Number(avgConfidence.toFixed(3)),
+    quirks,
+  };
 }
 
 async function runObsPtzCalibration() {
   if (ptzCalRuntime.running || !activePtzSession?.sourceName || !obsPtzState.activeDeviceId) return;
   const sourceName = activePtzSession.sourceName;
   const deviceId = obsPtzState.activeDeviceId;
-  const startedAt = Date.now();
 
   ptzCalRuntime.running = true;
   ptzCalRuntime.cancelRequested = false;
@@ -8303,13 +8971,15 @@ async function runObsPtzCalibration() {
   if (el.btnPtzCalCancel) el.btnPtzCalCancel.textContent = 'Cancel';
 
   let startPos = { ...obsPtzState.position };
-  const confidences = [];
-  const quirks = [];
+  let absResult = null;
+  let velResult = null;
+  let absErr = '';
+  let velErr = '';
 
   try {
     await stopHwPtzMovement();
     stopHwPreviewPolling(false);
-    setPtzCalUiProgress('Reading starting camera state...', 4);
+    setPtzCalUiProgress('Reading starting camera state...', 2);
     await fetchHwPtzState();
     startPos = {
       pan: Number(obsPtzState.position.pan) || 0,
@@ -8317,201 +8987,39 @@ async function runObsPtzCalibration() {
       zoom: Number(obsPtzState.position.zoom) || 0,
     };
 
-    const baseFrame = await grabCalGrayFrame(sourceName, 320);
-    if (baseFrame.std < 8) {
-      throw new Error('Scene has very low contrast/detail. Point camera at a textured still scene.');
+    // Phase 1: Absolute (ptz_move_abs) calibration (up to 5 min)
+    const absStart = Date.now();
+    try {
+      absResult = await runObsPtzAbsCalibrationPhase(sourceName, deviceId, startPos, absStart);
+    } catch (err) {
+      if (err?.message === '__CAL_CANCELED__') throw err;
+      absErr = err?.message || String(err);
+      console.warn('[PTZ Cal] Absolute phase failed, continuing to velocity:', absErr);
     }
 
-    // 1. Probe ptz_move_abs support, settle latency & pan axis sign
-    setPtzCalUiProgress('Testing ptz_move_abs & pan direction...', 10);
-    const panDir = startPos.pan > 0.7 ? -1 : 1;
-    let panProbeDelta = 0.04;
-    let probeRes = await calMoveAbsAndWait(
-      sourceName,
-      { pan: startPos.pan + panDir * panProbeDelta, tilt: startPos.tilt, zoom: startPos.zoom },
-      startedAt
-    );
-    let panShift = findCalTemplateShift(baseFrame, probeRes.frame);
-    if (Math.abs(panShift.dxNorm) < 0.01 || panShift.confidence < 0.4) {
-      panProbeDelta = 0.08;
-      probeRes = await calMoveAbsAndWait(
-        sourceName,
-        { pan: startPos.pan + panDir * panProbeDelta, tilt: startPos.tilt, zoom: startPos.zoom },
-        startedAt
-      );
-      panShift = findCalTemplateShift(baseFrame, probeRes.frame);
-    }
-    if (Math.abs(panShift.dxNorm) < 0.008 || panShift.confidence < 0.35) {
-      throw new Error('ptz_move_abs did not produce a measurable image shift (unsupported or blank scene).');
-    }
-    const settleMs = Math.max(400, probeRes.settleMs);
-    confidences.push(panShift.confidence);
-    // If +pan moves scene LEFT (dxNorm < 0), dragging scene RIGHT (dx > 0) needs -pan -> panScreenSign = -1
-    const panScreenSign = (panDir * panShift.dxNorm) > 0 ? 1 : -1;
-
-    // 2. Return & probe tilt axis sign
-    setPtzCalUiProgress('Testing tilt direction...', 18);
-    const homeFrame1 = (await calMoveAbsAndWait(sourceName, startPos, startedAt)).frame;
-    const tiltDir = startPos.tilt > 0.7 ? -1 : 1;
-    const tiltProbeRes = await calMoveAbsAndWait(
-      sourceName,
-      { pan: startPos.pan, tilt: startPos.tilt + tiltDir * 0.04, zoom: startPos.zoom },
-      startedAt
-    );
-    const tiltShift = findCalTemplateShift(homeFrame1, tiltProbeRes.frame);
-    if (tiltShift.confidence >= 0.35) confidences.push(tiltShift.confidence);
-    const tiltScreenSign = Math.abs(tiltShift.dyNorm) >= 0.005
-      ? ((tiltDir * tiltShift.dyNorm) > 0 ? 1 : -1)
-      : 1;
-
-    // 3. Deadband tests (minimum effective delta)
-    const testSteps = [0.001, 0.002, 0.004, 0.008, 0.015, 0.025, 0.04];
-    const measureAxisDeadband = async (axis, pctBase) => {
-      let detected = 0.04;
-      for (let i = 0; i < testSteps.length; i++) {
-        if (Date.now() - startedAt > OBS_PTZ_CAL_MAX_MS) break;
-        const d = testSteps[i];
-        setPtzCalUiProgress(`Checking ${axis} deadband (${d})...`, pctBase + i * 1.4);
-        const refRes = await calMoveAbsAndWait(sourceName, startPos, startedAt, 300, 3200);
-        const target = { ...startPos };
-        if (axis === 'pan') target.pan = startPos.pan + (startPos.pan > 0.8 ? -d : d);
-        else if (axis === 'tilt') target.tilt = startPos.tilt + (startPos.tilt > 0.8 ? -d : d);
-        else target.zoom = startPos.zoom + (startPos.zoom > 0.8 ? -d : d);
-        const mvRes = await calMoveAbsAndWait(sourceName, target, startedAt, 300, 3200);
-        if (axis === 'zoom') {
-          const zs = estimateCalZoomScale(refRes.frame, mvRes.frame);
-          if (zs.confidence >= 0.45 && Math.abs(zs.scale - 1.0) >= 0.018) {
-            detected = d;
-            break;
-          }
-        } else {
-          const sh = findCalTemplateShift(refRes.frame, mvRes.frame);
-          const moved = axis === 'pan' ? Math.abs(sh.dxNorm) : Math.abs(sh.dyNorm);
-          if (sh.confidence >= 0.4 && moved >= 0.006) {
-            detected = d;
-            break;
-          }
-        }
-      }
-      if (detected >= 0.015) quirks.push(`large ${axis} deadband (${detected})`);
-      return detected;
-    };
-
-    const deadbandPan = await measureAxisDeadband('pan', 22);
-    const deadbandTilt = await measureAxisDeadband('tilt', 32);
-    const deadbandZoom = await measureAxisDeadband('zoom', 42);
-
-    // 4. Backlash / round-trip test (Pan & Tilt)
-    setPtzCalUiProgress('Measuring pan & tilt backlash...', 52);
-    const blBaseRes = await calMoveAbsAndWait(sourceName, startPos, startedAt);
-    const blPanStep = Math.max(0.03, deadbandPan * 3);
-    await calMoveAbsAndWait(sourceName, { ...startPos, pan: startPos.pan + panDir * blPanStep }, startedAt);
-    const blPanRet = await calMoveAbsAndWait(sourceName, startPos, startedAt);
-    const blPanErr = findCalTemplateShift(blBaseRes.frame, blPanRet.frame);
-    const backlashPanPct = blPanErr.confidence >= 0.4 ? Math.abs(blPanErr.dxNorm) * 100 : 0;
-
-    const blTiltStep = Math.max(0.03, deadbandTilt * 3);
-    await calMoveAbsAndWait(sourceName, { ...startPos, tilt: startPos.tilt + tiltDir * blTiltStep }, startedAt);
-    const blTiltRet = await calMoveAbsAndWait(sourceName, startPos, startedAt);
-    const blTiltErr = findCalTemplateShift(blBaseRes.frame, blTiltRet.frame);
-    const backlashTiltPct = blTiltErr.confidence >= 0.4 ? Math.abs(blTiltErr.dyNorm) * 100 : 0;
-    if (backlashPanPct > 2 || backlashTiltPct > 2) quirks.push('noticeable backlash');
-
-    // 5. Dense Zoom Magnification Curve (0.0 -> 1.0 with auto-bisection if jump > 1.85x)
-    setPtzCalUiProgress('Building zoom magnification curve...', 58);
-    const zoomCurve = [];
-    const targetZoomStops = [0.0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.74, 0.85, 0.93, 1.0];
-    let zPrevRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: 0.0 }, startedAt, 450, 5000);
-    let cumMag = 1.0;
-    zoomCurve.push({ z: 0.0, mag: 1.0 });
-
-    const queue = targetZoomStops.slice(1);
-    while (queue.length > 0 && Date.now() - startedAt < OBS_PTZ_CAL_MAX_MS) {
-      const zNext = queue.shift();
-      const prevZ = zoomCurve[zoomCurve.length - 1].z;
-      if (zNext <= prevZ + 0.005) continue;
-      setPtzCalUiProgress(`Zoom curve Z=${zNext.toFixed(2)}...`, 58 + zNext * 22);
-      const nextRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: zNext }, startedAt, 400, 4500);
-      const est = estimateCalZoomScale(zPrevRes.frame, nextRes.frame);
-      if ((est.scale > 1.85 || est.confidence < 0.48) && zNext - prevZ > 0.05) {
-        const midZ = Number(((prevZ + zNext) / 2).toFixed(3));
-        queue.unshift(midZ, zNext);
-        continue;
-      }
-      if (est.confidence >= 0.38 && est.scale >= 0.97) {
-        cumMag *= Math.max(1.0, est.scale);
-        confidences.push(est.confidence);
-      }
-      zoomCurve.push({ z: Number(zNext.toFixed(3)), mag: Number(cumMag.toFixed(3)) });
-      zPrevRes = nextRes;
+    if (absResult?.supportsAbs) {
+      try {
+        await calMoveAbsAndWait(sourceName, startPos, Date.now(), 320, 4200);
+      } catch (_) {}
     }
 
-    // 6. Pan & Tilt sensitivity per screen at 4 zoom stops
-    const ptStops = [0.0, 0.33, 0.66, 1.0];
-    const panTiltCurve = [];
-    for (let i = 0; i < ptStops.length; i++) {
-      if (Date.now() - startedAt > OBS_PTZ_CAL_MAX_MS) break;
-      const z = ptStops[i];
-      const magHere = interpolateCalCurve(zoomCurve, 'z', 'mag', z) || 1.0;
-      const approxStep = Math.max(deadbandPan * 1.5, Math.min(0.08, 0.05 / Math.sqrt(magHere)));
-      setPtzCalUiProgress(`Pan/tilt scale at Z=${z.toFixed(2)}...`, 82 + i * 4);
-      const zBase = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: z }, startedAt, 400, 4500);
-
-      let pStep = approxStep;
-      const pTarget = startPos.pan + (startPos.pan > 0.6 ? -pStep : pStep);
-      const pRes = await calMoveAbsAndWait(sourceName, { pan: pTarget, tilt: startPos.tilt, zoom: z }, startedAt, 350, 4200);
-      const pSh = findCalTemplateShift(zBase.frame, pRes.frame);
-      const panPerW = pSh.confidence >= 0.4 && Math.abs(pSh.dxNorm) > 0.008
-        ? Math.abs(pTarget - startPos.pan) / Math.abs(pSh.dxNorm)
-        : null;
-      if (pSh.confidence >= 0.4) confidences.push(pSh.confidence);
-
-      const tBase = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: z }, startedAt, 350, 4200);
-      const tStep = Math.max(deadbandTilt * 1.5, approxStep);
-      const tTarget = startPos.tilt + (startPos.tilt > 0.6 ? -tStep : tStep);
-      const tRes = await calMoveAbsAndWait(sourceName, { pan: startPos.pan, tilt: tTarget, zoom: z }, startedAt, 350, 4200);
-      const tSh = findCalTemplateShift(tBase.frame, tRes.frame);
-      const tiltPerH = tSh.confidence >= 0.4 && Math.abs(tSh.dyNorm) > 0.008
-        ? Math.abs(tTarget - startPos.tilt) / Math.abs(tSh.dyNorm)
-        : null;
-      if (tSh.confidence >= 0.4) confidences.push(tSh.confidence);
-
-      if (panPerW != null || tiltPerH != null) {
-        panTiltCurve.push({
-          z,
-          panPerW: Number((panPerW || (tiltPerH ? tiltPerH * 1.25 : 0.25)).toFixed(4)),
-          tiltPerH: Number((tiltPerH || (panPerW ? panPerW * 0.75 : 0.18)).toFixed(4)),
-        });
-      }
+    // Phase 2: Velocity (ptz_move) calibration (up to 5 min)
+    const velStart = Date.now();
+    try {
+      velResult = await runObsPtzVelCalibrationPhase(sourceName, deviceId, startPos, !!absResult?.supportsAbs, velStart);
+    } catch (err) {
+      if (err?.message === '__CAL_CANCELED__') throw err;
+      velErr = err?.message || String(err);
+      console.warn('[PTZ Cal] Velocity phase failed:', velErr);
     }
 
-    const avgConfidence = confidences.length
-      ? confidences.reduce((a, b) => a + b, 0) / confidences.length
-      : 0;
+    if (!absResult && !velResult) {
+      throw new Error(absErr || velErr || 'Both absolute and velocity calibration failed.');
+    }
 
-    const result = {
-      version: 1,
-      deviceId,
-      sourceName,
-      calibratedAt: new Date().toISOString(),
-      supportsAbs: true,
-      settleMs: Math.round(settleMs),
-      panScreenSign,
-      tiltScreenSign,
-      deadbandPan,
-      deadbandTilt,
-      deadbandZoom,
-      backlashPanPct: Number(backlashPanPct.toFixed(2)),
-      backlashTiltPct: Number(backlashTiltPct.toFixed(2)),
-      zoomCurve,
-      panTiltCurve,
-      avgConfidence: Number(avgConfidence.toFixed(3)),
-      quirks,
-    };
-
-    ptzCalRuntime.pendingResult = result;
+    ptzCalRuntime.pendingResult = { abs: absResult, vel: velResult };
     setPtzCalUiProgress('Calibration complete!', 100);
-    renderPtzCalSummary(result);
+    renderPtzCalSummary(absResult, velResult, absErr, velErr);
     if (el.btnPtzCalSave) el.btnPtzCalSave.style.display = '';
     if (el.btnPtzCalStart) {
       el.btnPtzCalStart.disabled = false;
@@ -8534,13 +9042,16 @@ async function runObsPtzCalibration() {
     }
     if (el.btnPtzCalCancel) el.btnPtzCalCancel.textContent = 'Close';
   } finally {
-    try {
-      await callObsPtzVendorFallback(
-        'absReqName',
-        ['ptz_move_abs', 'ptz_set_position'],
-        buildHwDevicePayload(deviceId, startPos)
-      );
-    } catch (_) {}
+    await calSendVelStop(deviceId);
+    if (absResult?.supportsAbs) {
+      try {
+        await callObsPtzVendorFallback(
+          'absReqName',
+          ['ptz_move_abs', 'ptz_set_position'],
+          buildHwDevicePayload(deviceId, startPos)
+        );
+      } catch (_) {}
+    }
     ptzCalRuntime.running = false;
     ptzCalRuntime.cancelRequested = false;
     fetchPtzPreviewFrame(sourceName, true, { width: 1280, skipCache: false });
@@ -10316,6 +10827,39 @@ function setupPtzGestureHandlers() {
         obsPtzState.lastPinchDistance = initialPinchDistance;
         obsPtzState.calDragState = null;
         const cal = getActiveHwCalibration();
+        if (isHwAbsPreviewActive()) {
+          obsPtzState.absPreviewGen += 1;
+          stopHwPreviewPolling(false);
+          const curG = obsPtzState.absPreviewGesture;
+          const baseZoom = curG ? curG.targetZoom : (Number(obsPtzState.position.zoom) || 0);
+          obsPtzState.absPreviewGesture = {
+            txPx: curG ? curG.txPx : 0,
+            tyPx: curG ? curG.tyPx : 0,
+            scale: curG ? curG.scale : 1,
+            basePan: curG ? curG.basePan : (Number(obsPtzState.position.pan) || 0),
+            baseTilt: curG ? curG.baseTilt : (Number(obsPtzState.position.tilt) || 0),
+            baseZoom: curG ? curG.baseZoom : baseZoom,
+            targetPan: curG ? curG.targetPan : (Number(obsPtzState.position.pan) || 0),
+            targetTilt: curG ? curG.targetTilt : (Number(obsPtzState.position.tilt) || 0),
+            targetZoom: baseZoom,
+            panChanged: curG ? curG.panChanged : false,
+            tiltChanged: curG ? curG.tiltChanged : false,
+            zoomChanged: curG ? curG.zoomChanged : false,
+            startX: 0,
+            startY: 0,
+            startTx: curG ? curG.txPx : 0,
+            startTy: curG ? curG.tyPx : 0,
+            startPan: curG ? curG.targetPan : (Number(obsPtzState.position.pan) || 0),
+            startTilt: curG ? curG.targetTilt : (Number(obsPtzState.position.tilt) || 0),
+            startZoom: baseZoom,
+            startDist: initialPinchDistance,
+            startMag: calZoomToMag(cal, baseZoom),
+            startScale: curG ? curG.scale : 1,
+          };
+          obsPtzState.calPinchState = null;
+          hideHwDragIndicator();
+          return;
+        }
         if (cal?.supportsAbs) {
           obsPtzState.calPinchState = {
             startDist: initialPinchDistance,
@@ -10339,6 +10883,41 @@ function setupPtzGestureHandlers() {
       obsPtzState.lastPinchDistance = 0;
       obsPtzState.calPinchState = null;
       const cal = getActiveHwCalibration();
+      if (isHwAbsPreviewActive()) {
+        obsPtzState.absPreviewGen += 1;
+        stopHwPreviewPolling(false);
+        clearHwAbsPreviewTransform();
+        const startPan = Number(obsPtzState.position.pan) || 0;
+        const startTilt = Number(obsPtzState.position.tilt) || 0;
+        const startZoom = Number(obsPtzState.position.zoom) || 0;
+        obsPtzState.absPreviewGesture = {
+          txPx: 0,
+          tyPx: 0,
+          scale: 1,
+          basePan: startPan,
+          baseTilt: startTilt,
+          baseZoom: startZoom,
+          targetPan: startPan,
+          targetTilt: startTilt,
+          targetZoom: startZoom,
+          panChanged: false,
+          tiltChanged: false,
+          zoomChanged: false,
+          startX: e.clientX,
+          startY: e.clientY,
+          startTx: 0,
+          startTy: 0,
+          startPan,
+          startTilt,
+          startZoom,
+          startDist: 0,
+          startMag: calZoomToMag(cal, startZoom),
+          startScale: 1,
+        };
+        obsPtzState.calDragState = null;
+        hideHwDragIndicator();
+        return;
+      }
       if (cal?.supportsAbs) {
         obsPtzState.calDragState = {
           startX: e.clientX,
@@ -10363,9 +10942,20 @@ function setupPtzGestureHandlers() {
       const cal = getActiveHwCalibration();
 
       if (activePtzPointers.size === 2) {
-        // 2-Finger Pinch to Zoom (calibrated absolute zoom if available, else velocity fallback)
+        // 2-Finger Pinch to Zoom (CSS preview + send on release, calibrated throttled abs, or velocity fallback)
         const pts = Array.from(activePtzPointers.values());
         const currentDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (obsPtzState.absPreviewGesture && obsPtzState.absPreviewGesture.startDist > 10 && cal?.supportsAbs) {
+          const g = obsPtzState.absPreviewGesture;
+          const ratio = currentDist / g.startDist;
+          const targetMag = g.startMag * ratio;
+          const targetZoom = calMagToZoom(cal, targetMag);
+          g.targetZoom = targetZoom;
+          g.zoomChanged = Math.abs(targetZoom - g.baseZoom) >= Math.max(0.002, (cal.deadbandZoom || 0.004) * 0.6);
+          g.scale = Math.max(0.5, Math.min(4.0, g.startScale * ratio));
+          applyHwAbsPreviewTransform(g);
+          return;
+        }
         if (cal?.supportsAbs && obsPtzState.calPinchState && obsPtzState.calPinchState.startDist > 10) {
           const targetMag = obsPtzState.calPinchState.startMag * (currentDist / obsPtzState.calPinchState.startDist);
           const targetZoom = calMagToZoom(cal, targetMag);
@@ -10394,8 +10984,24 @@ function setupPtzGestureHandlers() {
           obsPtzState.lastPinchDistance = currentDist;
         }
       } else if (activePtzPointers.size === 1 && obsPtzState.dragAnchor) {
-        // 1-Finger Drag to Pan/Tilt (calibrated absolute drag if available, else velocity slide)
+        // 1-Finger Drag to Pan/Tilt (CSS preview + send on release, calibrated throttled abs, or velocity slide)
         const rect = el.ptzGestureViewport.getBoundingClientRect();
+        if (obsPtzState.absPreviewGesture && cal?.supportsAbs) {
+          const g = obsPtzState.absPreviewGesture;
+          const dxPx = e.clientX - g.startX;
+          const dyPx = e.clientY - g.startY;
+          const maxTx = Math.max(40, rect.width * 0.85);
+          const maxTy = Math.max(40, rect.height * 0.85);
+          g.txPx = Math.max(-maxTx, Math.min(maxTx, g.startTx + dxPx));
+          g.tyPx = Math.max(-maxTy, Math.min(maxTy, g.startTy + dyPx));
+          const { panPerW, tiltPerH } = getCalPanTiltPerScreen(cal, g.targetZoom);
+          g.targetPan = Math.max(-1, Math.min(1, g.startPan + (dxPx / Math.max(1, rect.width)) * panPerW * (cal.panScreenSign || -1)));
+          g.targetTilt = Math.max(-1, Math.min(1, g.startTilt + (dyPx / Math.max(1, rect.height)) * tiltPerH * (cal.tiltScreenSign || 1)));
+          g.panChanged = Math.abs(g.targetPan - g.basePan) >= Math.max(0.002, (cal.deadbandPan || 0.004) * 0.6);
+          g.tiltChanged = Math.abs(g.targetTilt - g.baseTilt) >= Math.max(0.002, (cal.deadbandTilt || 0.004) * 0.6);
+          applyHwAbsPreviewTransform(g);
+          return;
+        }
         if (cal?.supportsAbs && obsPtzState.calDragState) {
           const dxPx = e.clientX - obsPtzState.calDragState.startX;
           const dyPx = e.clientY - obsPtzState.calDragState.startY;
@@ -10484,12 +11090,17 @@ function setupPtzGestureHandlers() {
     activePtzPointers.delete(e.pointerId);
     if (isHwPtzMode()) {
       if (activePtzPointers.size === 0) {
+        const hadAbsPreview = !!obsPtzState.absPreviewGesture;
         const hadCal = !!(obsPtzState.calDragState || obsPtzState.calPinchState);
         obsPtzState.pinchActive = false;
         obsPtzState.lastPinchDistance = 0;
         obsPtzState.calDragState = null;
         obsPtzState.calPinchState = null;
-        if (hadCal) {
+        if (hadAbsPreview) {
+          obsPtzState.dragAnchor = null;
+          hideHwDragIndicator();
+          commitHwAbsPreviewGesture();
+        } else if (hadCal) {
           flushHwAbsMoveQueue();
           stopHwPreviewPolling(true);
           obsPtzState.dragAnchor = null;
@@ -10498,10 +11109,26 @@ function setupPtzGestureHandlers() {
           stopHwPtzMovement();
         }
       } else if (activePtzPointers.size === 1 && obsPtzState.pinchActive) {
+        const hadAbsPreview = !!obsPtzState.absPreviewGesture;
         const hadCalPinch = !!obsPtzState.calPinchState;
         obsPtzState.pinchActive = false;
         obsPtzState.lastPinchDistance = 0;
         obsPtzState.calPinchState = null;
+        if (hadAbsPreview) {
+          const remaining = Array.from(activePtzPointers.values())[0];
+          if (remaining && el.ptzGestureViewport) {
+            const rect = el.ptzGestureViewport.getBoundingClientRect();
+            obsPtzState.dragAnchor = { x: remaining.x - rect.left, y: remaining.y - rect.top };
+            const g = obsPtzState.absPreviewGesture;
+            g.startX = remaining.x;
+            g.startY = remaining.y;
+            g.startTx = g.txPx;
+            g.startTy = g.tyPx;
+            g.startPan = g.targetPan;
+            g.startTilt = g.targetTilt;
+          }
+          return;
+        }
         if (hadCalPinch) {
           flushHwAbsMoveQueue();
         } else {
