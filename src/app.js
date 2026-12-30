@@ -362,7 +362,6 @@ const el = {
   ptzPresetsListContainer: document.getElementById('ptz-presets-list-container'),
   modalHwPresetActions: document.getElementById('modal-hw-preset-actions'),
   hwPresetSheetTitle: document.getElementById('hw-preset-sheet-title'),
-  btnHwPresetActCall: document.getElementById('btn-hw-preset-act-call'),
   btnHwPresetActSet: document.getElementById('btn-hw-preset-act-set'),
   btnHwPresetActRename: document.getElementById('btn-hw-preset-act-rename'),
   btnHwPresetActDelete: document.getElementById('btn-hw-preset-act-delete'),
@@ -373,6 +372,9 @@ const el = {
   formSavePtzPreset: document.getElementById('form-save-ptz-preset'),
   inputPtzPresetName: document.getElementById('input-ptz-preset-name'),
   btnCancelSavePtzPreset: document.getElementById('btn-cancel-save-ptz-preset'),
+  btnHwRenameTemp: document.getElementById('btn-hw-rename-temp'),
+  btnHwRenameOnvif: document.getElementById('btn-hw-rename-onvif'),
+  btnSubmitSavePtzPreset: document.getElementById('btn-submit-save-ptz-preset'),
   ptzModeBar: document.getElementById('ptz-mode-bar'),
   btnPtzModeDigital: document.getElementById('btn-ptz-mode-digital'),
   btnPtzModeHw: document.getElementById('btn-ptz-mode-hw'),
@@ -3102,12 +3104,20 @@ function setupEventListeners() {
       closeHwPresetActionSheet();
     });
   }
-  if (el.btnHwPresetActCall) {
-    el.btnHwPresetActCall.addEventListener('click', async (e) => {
+  if (el.btnHwRenameTemp) {
+    el.btnHwRenameTemp.addEventListener('click', async (e) => {
       e.preventDefault();
-      const preset = obsPtzState.actionSheetPreset;
-      closeHwPresetActionSheet();
-      if (preset) await recallHwPtzPreset(preset);
+      const preset = obsPtzState.renamingPreset;
+      const newName = el.inputPtzPresetName?.value || '';
+      if (preset) await renameHwPtzPresetTemp(preset, newName);
+    });
+  }
+  if (el.btnHwRenameOnvif) {
+    el.btnHwRenameOnvif.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const preset = obsPtzState.renamingPreset;
+      const newName = el.inputPtzPresetName?.value || '';
+      if (preset) await renameHwPtzPresetOnvifMoveAndBack(preset, newName);
     });
   }
   if (el.btnHwPresetActSet) {
@@ -7068,6 +7078,7 @@ const obsPtzState = {
   thumbReqName: null,
   thumbsUnsupported: false,
   presetThumbs: {},
+  presetNameOverrides: {},
   renamingPreset: null,
   activePresetId: null,
   actionSheetPreset: null,
@@ -7761,9 +7772,11 @@ async function moveHwPtzAbsZoom(zoomVal) {
 // --- ONVIF PTZ Local Auto-Calibration (100% LAN, OBS Persistent Data Storage) ---
 const OBS_PTZ_CAL_SLOT = 'obs_blade_ptz_cal_v1';
 const OBS_PTZ_CAL_VEL_SLOT = 'obs_blade_ptz_cal_vel_v1';
+const OBS_PTZ_PRESET_NAMES_SLOT = 'obs_blade_ptz_preset_names_v1';
 const OBS_PTZ_CAL_REALM = 'OBS_WEBSOCKET_DATA_REALM_GLOBAL';
 const OBS_PTZ_CAL_FALLBACK_KEY = 'obs_blade_ptz_cal_fallback_v1';
 const OBS_PTZ_CAL_VEL_FALLBACK_KEY = 'obs_blade_ptz_cal_vel_fallback_v1';
+const OBS_PTZ_PRESET_NAMES_FALLBACK_KEY = 'obs_blade_ptz_preset_names_fallback_v1';
 const OBS_PTZ_CAL_ABS_MAX_MS = 5 * 60 * 1000;
 const OBS_PTZ_CAL_VEL_MAX_MS = 5 * 60 * 1000;
 const OBS_PTZ_CAL_MAX_MS = OBS_PTZ_CAL_ABS_MAX_MS;
@@ -8059,12 +8072,14 @@ async function persistObsCalSlot(slotName, fallbackKey, payload) {
 
 async function loadObsPtzCalibrationsFromObs(force = false) {
   if (obsPtzState.calibrationsLoaded && !force) return obsPtzState.calibrations;
-  const [absMap, velMap] = await Promise.all([
+  const [absMap, velMap, nameMap] = await Promise.all([
     loadObsCalSlot(OBS_PTZ_CAL_SLOT, OBS_PTZ_CAL_FALLBACK_KEY),
     loadObsCalSlot(OBS_PTZ_CAL_VEL_SLOT, OBS_PTZ_CAL_VEL_FALLBACK_KEY),
+    loadObsCalSlot(OBS_PTZ_PRESET_NAMES_SLOT, OBS_PTZ_PRESET_NAMES_FALLBACK_KEY),
   ]);
   obsPtzState.calibrations = absMap;
   obsPtzState.velCalibrations = velMap;
+  obsPtzState.presetNameOverrides = nameMap;
   obsPtzState.calibrationsLoaded = true;
   updateHwStatusBadge();
   return obsPtzState.calibrations;
@@ -8076,6 +8091,47 @@ async function persistObsPtzCalibrationsMap() {
 
 async function persistObsPtzVelCalibrationsMap() {
   return persistObsCalSlot(OBS_PTZ_CAL_VEL_SLOT, OBS_PTZ_CAL_VEL_FALLBACK_KEY, obsPtzState.velCalibrations || {});
+}
+
+async function persistObsPtzPresetNamesMap() {
+  return persistObsCalSlot(OBS_PTZ_PRESET_NAMES_SLOT, OBS_PTZ_PRESET_NAMES_FALLBACK_KEY, obsPtzState.presetNameOverrides || {});
+}
+
+function getHwPresetDisplayName(preset) {
+  if (!preset) return '';
+  const devId = obsPtzState.activeDeviceId;
+  const ov = devId && obsPtzState.presetNameOverrides?.[devId]?.[String(preset.id)];
+  return typeof ov === 'string' && ov.trim() ? ov.trim() : (preset.name || `Preset ${preset.slot}`);
+}
+
+function hasHwPresetTempName(preset) {
+  if (!preset) return false;
+  const devId = obsPtzState.activeDeviceId;
+  const ov = devId && obsPtzState.presetNameOverrides?.[devId]?.[String(preset.id)];
+  return typeof ov === 'string' && ov.trim().length > 0;
+}
+
+async function setHwPresetNameOverride(deviceId, presetId, name) {
+  if (!deviceId || presetId == null) return false;
+  if (!obsPtzState.presetNameOverrides || typeof obsPtzState.presetNameOverrides !== 'object') {
+    obsPtzState.presetNameOverrides = {};
+  }
+  if (!obsPtzState.presetNameOverrides[deviceId] || typeof obsPtzState.presetNameOverrides[deviceId] !== 'object') {
+    obsPtzState.presetNameOverrides[deviceId] = {};
+  }
+  obsPtzState.presetNameOverrides[deviceId][String(presetId)] = String(name).trim();
+  return persistObsPtzPresetNamesMap();
+}
+
+async function clearHwPresetNameOverride(deviceId, presetId) {
+  if (!deviceId || presetId == null) return false;
+  const devMap = obsPtzState.presetNameOverrides?.[deviceId];
+  if (!devMap || !(String(presetId) in devMap)) return false;
+  delete devMap[String(presetId)];
+  if (Object.keys(devMap).length === 0) {
+    delete obsPtzState.presetNameOverrides[deviceId];
+  }
+  return persistObsPtzPresetNamesMap();
 }
 
 function calLerp(a, b, t) {
@@ -8266,12 +8322,30 @@ function loadImageElementFromDataUrl(dataUrl) {
 }
 
 async function grabCalGrayFrame(sourceName, width = 320) {
-  const res = await state.obs.call('GetSourceScreenshot', {
-    sourceName,
-    imageFormat: 'jpg',
-    imageWidth: width,
-  });
-  if (!res?.imageData) throw new Error('OBS returned empty screenshot');
+  let res = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (ptzCalRuntime.cancelRequested) throw new Error('__CAL_CANCELED__');
+    try {
+      res = await state.obs.call(
+        'GetSourceScreenshot',
+        {
+          sourceName,
+          imageFormat: 'jpg',
+          imageWidth: width,
+        },
+        8000
+      );
+      if (res?.imageData) break;
+      lastErr = new Error('OBS returned empty screenshot');
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < 2) {
+      await calSleepCancelable(350);
+    }
+  }
+  if (!res?.imageData) throw lastErr || new Error('OBS returned empty screenshot');
   const img = await loadImageElementFromDataUrl(res.imageData);
   const w = Math.max(64, Math.round(width));
   const aspect = img.naturalWidth > 0 && img.naturalHeight > 0 ? img.naturalHeight / img.naturalWidth : 9 / 16;
@@ -8482,10 +8556,10 @@ function scoreZoomScaleZncc(ref, cur, scale, ox = 0, oy = 0, stride = 3) {
 }
 
 function estimateCalZoomScale(ref, cur) {
-  // Coarse scan from 0.96x to 2.25x
+  // Coarse scan from 0.96x to 2.45x
   let bestScale = 1.0;
   let bestScore = -2;
-  for (let s = 0.96; s <= 2.25; s += 0.05) {
+  for (let s = 0.96; s <= 2.45; s += 0.05) {
     const sc = scoreZoomScaleZncc(ref, cur, s, 0, 0, 5);
     if (sc > bestScore) {
       bestScore = sc;
@@ -8499,7 +8573,7 @@ function estimateCalZoomScale(ref, cur) {
   let fineScore = -2;
   let fineScale = bestScale;
   const sMin = Math.max(0.95, bestScale - 0.07);
-  const sMax = Math.min(2.3, bestScale + 0.07);
+  const sMax = Math.min(2.5, bestScale + 0.07);
   for (let s = sMin; s <= sMax; s += 0.01) {
     const sc = scoreZoomScaleZncc(ref, cur, s, 0, 0, 3);
     if (sc > fineScore) {
@@ -8519,7 +8593,7 @@ function estimateCalZoomScale(ref, cur) {
   }
   let ultraScale = fineScale;
   let ultraScore = fineScore;
-  for (let s = Math.max(0.95, fineScale - 0.018); s <= Math.min(2.3, fineScale + 0.018); s += 0.004) {
+  for (let s = Math.max(0.95, fineScale - 0.018); s <= Math.min(2.5, fineScale + 0.018); s += 0.004) {
     const sc = scoreZoomScaleZncc(ref, cur, s, bestOx, bestOy, 3);
     if (sc > ultraScore) {
       ultraScore = sc;
@@ -8529,7 +8603,7 @@ function estimateCalZoomScale(ref, cur) {
   return { scale: ultraScale, confidence: ultraScore, ox: bestOx, oy: bestOy };
 }
 
-async function calMoveAbsAndWait(sourceName, target, startTimeMs, minWaitMs = 350, maxWaitMs = 4500) {
+async function calMoveAbsAndWait(sourceName, target, startTimeMs, minWaitMs = 350, maxWaitMs = 4500, frameWidth = 320) {
   await checkExternalPtzMoveBeforeStep();
   const payload = {};
   if (typeof target.pan === 'number') payload.pan = Math.max(-1, Math.min(1, Number(target.pan.toFixed(5))));
@@ -8544,14 +8618,14 @@ async function calMoveAbsAndWait(sourceName, target, startTimeMs, minWaitMs = 35
   );
   await calSleepCancelable(minWaitMs);
 
-  let prev = await grabCalGrayFrame(sourceName, 320);
+  let prev = await grabCalGrayFrame(sourceName, frameWidth);
   let stableCount = 0;
   let lastFrame = prev;
   while (Date.now() - t0 < maxWaitMs) {
     if (ptzCalRuntime.cancelRequested) throw new Error('__CAL_CANCELED__');
     if (Date.now() - startTimeMs > OBS_PTZ_CAL_MAX_MS) break;
     await calSleep(260);
-    const cur = await grabCalGrayFrame(sourceName, 320);
+    const cur = await grabCalGrayFrame(sourceName, frameWidth);
     const mad = calFrameMad(prev, cur);
     prev = cur;
     lastFrame = cur;
@@ -8687,6 +8761,9 @@ function renderPtzCalSummary(absCal, velCal, absErr = '', velErr = '') {
     lines.push(row('Deadband P / T / Z', `${absCal.deadbandPan} / ${absCal.deadbandTilt} / ${absCal.deadbandZoom}`));
     lines.push(row('Backlash P / T', `${(absCal.backlashPanPct || 0).toFixed(1)}% / ${(absCal.backlashTiltPct || 0).toFixed(1)}%`));
     lines.push(row('Optical Zoom Range', `1.0x – ${maxMag} (${(absCal.zoomCurve || []).length} pts)`));
+    if (Array.isArray(absCal.zoomSkippedStops) && absCal.zoomSkippedStops.length) {
+      lines.push(row('Zoom Skipped', absCal.zoomSkippedStops.join(', ')));
+    }
     lines.push(row('Pan/Tilt per Screen', ptLine || 'n/a'));
     lines.push(row('Avg Match Confidence', `${Math.round((absCal.avgConfidence || 0) * 100)}%`));
     if (absCal.quirks && absCal.quirks.length) {
@@ -8776,8 +8853,36 @@ function cancelObsPtzCalibration() {
 
 async function savePendingObsPtzCalibration() {
   const pending = ptzCalRuntime.pendingResult;
-  if (!pending || !obsPtzState.activeDeviceId) return;
-  const devId = obsPtzState.activeDeviceId;
+  const devId =
+    obsPtzState.activeDeviceId ||
+    ptzCalRuntime.deviceId ||
+    pending?.abs?.deviceId ||
+    pending?.vel?.deviceId ||
+    '';
+  if (!pending) {
+    if (el.ptzCalError) {
+      el.ptzCalError.textContent = 'Save failed: no calibration results ready yet.';
+      el.ptzCalError.style.display = 'block';
+    }
+    return;
+  }
+  if (!devId) {
+    if (el.ptzCalError) {
+      el.ptzCalError.textContent = 'Save failed: camera device ID missing (reconnect and try again).';
+      el.ptzCalError.style.display = 'block';
+    }
+    return;
+  }
+  if (!obsPtzState.calibrations || typeof obsPtzState.calibrations !== 'object') {
+    obsPtzState.calibrations = {};
+  }
+  if (!obsPtzState.velCalibrations || typeof obsPtzState.velCalibrations !== 'object') {
+    obsPtzState.velCalibrations = {};
+  }
+  if (el.btnPtzCalSave) {
+    el.btnPtzCalSave.disabled = true;
+    el.btnPtzCalSave.textContent = 'Saving...';
+  }
   const savedNames = [];
   let savedToObs = true;
   try {
@@ -8793,6 +8898,9 @@ async function savePendingObsPtzCalibration() {
       savedToObs = savedToObs && ok;
       savedNames.push('Vel');
     }
+    if (!savedNames.length) {
+      throw new Error('Neither Absolute nor Velocity calibration succeeded.');
+    }
     updateHwStatusBadge();
     showPtzBanner(
       savedToObs
@@ -8805,6 +8913,11 @@ async function savePendingObsPtzCalibration() {
     if (el.ptzCalError) {
       el.ptzCalError.textContent = `Save failed: ${err?.message || err}`;
       el.ptzCalError.style.display = 'block';
+    }
+  } finally {
+    if (el.btnPtzCalSave) {
+      el.btnPtzCalSave.disabled = false;
+      el.btnPtzCalSave.textContent = 'Save to OBS';
     }
   }
 }
@@ -8927,11 +9040,12 @@ async function runObsPtzAbsCalibrationPhase(sourceName, deviceId, startPos, star
   const backlashTiltPct = blTiltErr.confidence >= 0.4 ? Math.abs(blTiltErr.dyNorm) * 100 : 0;
   if (backlashPanPct > 2 || backlashTiltPct > 2) quirks.push('noticeable backlash');
 
-  // 5. Dense Zoom Magnification Curve (0.0 -> 1.0 with auto-bisection if jump > 1.85x)
+  // 5. Dense Zoom Magnification Curve (0.0 -> 1.0 at 480px with auto-bisection & skipped-stop tracking)
   setPtzCalUiProgress('[Abs 1/2] Building zoom magnification curve...', 29);
   const zoomCurve = [];
+  const zoomSkippedStops = [];
   const targetZoomStops = [0.0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.74, 0.85, 0.93, 1.0];
-  let zPrevRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: 0.0 }, startedAt, 450, 5000);
+  let zPrevRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: 0.0 }, startedAt, 450, 5000, 480);
   let cumMag = 1.0;
   zoomCurve.push({ z: 0.0, mag: 1.0 });
 
@@ -8941,7 +9055,7 @@ async function runObsPtzAbsCalibrationPhase(sourceName, deviceId, startPos, star
     const prevZ = zoomCurve[zoomCurve.length - 1].z;
     if (zNext <= prevZ + 0.005) continue;
     setPtzCalUiProgress(`[Abs 1/2] Zoom curve Z=${zNext.toFixed(2)}...`, 29 + zNext * 11);
-    const nextRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: zNext }, startedAt, 400, 4500);
+    const nextRes = await calMoveAbsAndWait(sourceName, { ...startPos, zoom: zNext }, startedAt, 400, 4500, 480);
     const est = estimateCalZoomScale(zPrevRes.frame, nextRes.frame);
     if ((est.scale > 1.85 || est.confidence < 0.48) && zNext - prevZ > 0.05) {
       const midZ = Number(((prevZ + zNext) / 2).toFixed(3));
@@ -8951,9 +9065,14 @@ async function runObsPtzAbsCalibrationPhase(sourceName, deviceId, startPos, star
     if (est.confidence >= 0.38 && est.scale >= 0.97) {
       cumMag *= Math.max(1.0, est.scale);
       confidences.push(est.confidence);
+    } else {
+      zoomSkippedStops.push(`Z${zNext.toFixed(2)} (${Math.round(Math.max(0, est.confidence) * 100)}%)`);
     }
     zoomCurve.push({ z: Number(zNext.toFixed(3)), mag: Number(cumMag.toFixed(3)) });
     zPrevRes = nextRes;
+  }
+  if (zoomSkippedStops.length) {
+    quirks.push(`skipped ${zoomSkippedStops.length} zoom stop(s)`);
   }
 
   // 6. Pan & Tilt sensitivity per screen at 4 zoom stops
@@ -9014,6 +9133,7 @@ async function runObsPtzAbsCalibrationPhase(sourceName, deviceId, startPos, star
     backlashPanPct: Number(backlashPanPct.toFixed(2)),
     backlashTiltPct: Number(backlashTiltPct.toFixed(2)),
     zoomCurve,
+    zoomSkippedStops,
     panTiltCurve,
     avgConfidence: Number(avgConfidence.toFixed(3)),
     quirks,
@@ -9502,11 +9622,14 @@ function renderHwPtzPresetsList() {
     const card = document.createElement('div');
     const isActive = obsPtzState.activePresetId != null && String(obsPtzState.activePresetId) === String(preset.id);
     card.className = `ptz-preset-item-card hik-hw-preset${isActive ? ' active' : ''}`;
+    const dispName = getHwPresetDisplayName(preset);
+    const isTempName = hasHwPresetTempName(preset);
     card.innerHTML = `
       <div class="ptz-preset-info-left">
         <img class="ptz-preset-thumb" alt="" style="display: none;" />
         <span class="filter-kind-pill" style="font-size: 10px;">#${escapeHtml(String(preset.slot))}</span>
-        <span class="ptz-preset-name">${escapeHtml(preset.name)}</span>
+        <span class="ptz-preset-name" title="${escapeHtml(isTempName ? `Temp name in OBS (camera: ${preset.name})` : dispName)}">${escapeHtml(dispName)}</span>
+        ${isTempName ? '<span class="ptz-preset-temp-badge" title="Temporary display name stored in OBS (not yet written to camera)">Temp</span>' : ''}
       </div>
       <div class="ptz-preset-actions-right">
         <button type="button" class="btn-ptz-preset-more" title="Preset Options" aria-label="Preset Options">
@@ -9653,7 +9776,7 @@ function openHwPresetActionSheet(preset) {
   obsPtzState.actionSheetPreset = preset;
   obsPtzState.pendingSheetConfirm = '';
   if (el.hwPresetSheetTitle) {
-    el.hwPresetSheetTitle.textContent = `#${preset.slot} — ${preset.name}`;
+    el.hwPresetSheetTitle.textContent = `#${preset.slot} — ${getHwPresetDisplayName(preset)}`;
   }
   syncHwPresetSheetButtons();
   el.modalHwPresetActions.classList.add('open');
@@ -9679,6 +9802,7 @@ async function setHwPtzPresetPosition(preset) {
       buildHwDevicePayload(obsPtzState.activeDeviceId, { id: preset.id })
     );
     delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${preset.id}`];
+    await clearHwPresetNameOverride(obsPtzState.activeDeviceId, preset.id).catch(() => {});
     obsPtzState.activePresetId = preset.id;
     showPtzBanner(`✓ Set preset #${preset.slot} "${preset.name}" to current position`, false);
     await loadHwPtzPresetsList();
@@ -9740,6 +9864,7 @@ async function saveHwPtzPreset(slot, name) {
       });
     }
     delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${presetId}`];
+    await clearHwPresetNameOverride(obsPtzState.activeDeviceId, presetId).catch(() => {});
     showPtzBanner(`✓ Saved camera preset #${slotNum} "${finalName}"`, false);
     await loadHwPtzPresetsList();
     closeSavePtzPresetModal();
@@ -9748,24 +9873,83 @@ async function saveHwPtzPreset(slot, name) {
   }
 }
 
-async function renameHwPtzPreset(preset, name) {
+async function renameHwPtzPresetTemp(preset, name) {
   if (!obsPtzState.available || !obsPtzState.activeDeviceId || !preset) return;
   const cleanName = String(name || '').trim();
   if (!cleanName) return;
   try {
+    const savedToObs = await setHwPresetNameOverride(obsPtzState.activeDeviceId, preset.id, cleanName);
+    showPtzBanner(
+      savedToObs
+        ? `✓ Temp renamed preset #${preset.slot} to "${cleanName}" (OBS override, camera untouched)`
+        : `✓ Temp renamed preset #${preset.slot} to "${cleanName}" (saved locally)`,
+      false
+    );
+    renderHwPtzPresetsList();
+    closeSavePtzPresetModal();
+  } catch (err) {
+    showPtzBanner(`Error saving temp preset name: ${err?.message || err}`, true);
+  }
+}
+
+async function renameHwPtzPresetOnvifMoveAndBack(preset, name) {
+  if (!obsPtzState.available || !obsPtzState.activeDeviceId || !preset) return;
+  const cleanName = String(name || '').trim();
+  if (!cleanName) return;
+  const devId = obsPtzState.activeDeviceId;
+  if (el.btnHwRenameOnvif) {
+    el.btnHwRenameOnvif.disabled = true;
+    el.btnHwRenameOnvif.textContent = 'Moving...';
+  }
+  if (el.btnHwRenameTemp) el.btnHwRenameTemp.disabled = true;
+  let origPos = null;
+  try {
+    await fetchHwPtzState().catch(() => {});
+    origPos = {
+      pan: Number(obsPtzState.position.pan) || 0,
+      tilt: Number(obsPtzState.position.tilt) || 0,
+      zoom: Number(obsPtzState.position.zoom) || 0,
+    };
+    showPtzBanner(`Moving to preset #${preset.slot} before renaming in camera...`, false);
+    await callObsPtzVendorFallback(
+      'recallReqName',
+      ['ptz_preset_recall', 'preset_recall'],
+      buildHwDevicePayload(devId, { id: preset.id })
+    );
+    const cal = getActiveHwCalibration();
+    const settleWait = Math.min(4500, Math.max(2000, Math.round((cal?.settleMs || 2500) * 0.9)));
+    await calSleep(settleWait);
     await callObsPtzVendor(
       'ptz_preset_update',
-      buildHwDevicePayload(obsPtzState.activeDeviceId, {
+      buildHwDevicePayload(devId, {
         id: preset.id,
         changes: { name: cleanName },
       })
     );
-    showPtzBanner(`✓ Renamed preset #${preset.slot} to "${cleanName}"`, false);
+    await clearHwPresetNameOverride(devId, preset.id).catch(() => {});
+    if (origPos && (cal?.supportsAbs || obsPtzState.absReqName)) {
+      await callObsPtzVendorFallback(
+        'absReqName',
+        ['ptz_move_abs', 'ptz_set_position'],
+        buildHwDevicePayload(devId, origPos)
+      ).catch(() => {});
+    }
+    showPtzBanner(`✓ Renamed preset #${preset.slot} to "${cleanName}" in camera (ONVIF)`, false);
     await loadHwPtzPresetsList();
     closeSavePtzPresetModal();
   } catch (err) {
     showPtzBanner(`Error renaming camera preset: ${err?.message || err}`, true);
+  } finally {
+    if (el.btnHwRenameOnvif) {
+      el.btnHwRenameOnvif.disabled = false;
+      el.btnHwRenameOnvif.textContent = 'Move, Rename & Back';
+    }
+    if (el.btnHwRenameTemp) el.btnHwRenameTemp.disabled = false;
   }
+}
+
+async function renameHwPtzPreset(preset, name) {
+  return renameHwPtzPresetTemp(preset, name);
 }
 
 async function deleteHwPtzPreset(preset) {
@@ -9779,7 +9963,8 @@ async function deleteHwPtzPreset(preset) {
       })
     );
     delete obsPtzState.presetThumbs[`${obsPtzState.activeDeviceId}:${preset.id}`];
-    showPtzBanner(`Removed camera preset #${preset.slot} "${preset.name}"`, false);
+    await clearHwPresetNameOverride(obsPtzState.activeDeviceId, preset.id).catch(() => {});
+    showPtzBanner(`Removed camera preset #${preset.slot} "${getHwPresetDisplayName(preset)}"`, false);
     await loadHwPtzPresetsList();
   } catch (err) {
     showPtzBanner(`Error deleting camera preset: ${err?.message || err}`, true);
@@ -9791,13 +9976,15 @@ function openRenameHwPtzPresetModal(preset) {
   obsPtzState.renamingPreset = preset;
   if (el.groupPtzPresetSlot) el.groupPtzPresetSlot.style.display = 'none';
   if (el.ptzSavePresetHelp) {
-    el.ptzSavePresetHelp.textContent = `Renames preset #${preset.slot} in obs-ptz (OBS Scene Collection).`;
+    el.ptzSavePresetHelp.textContent =
+      `Choose "Rename Only (Temp)" to save a label in OBS without moving the camera, or "Move, Rename & Back" to recall preset #${preset.slot}, write the name inside the camera (ONVIF), and return.`;
   }
   const titleEl = el.modalSavePtzPreset?.querySelector('.dialog-title-blade');
   if (titleEl) titleEl.textContent = `Rename Preset #${preset.slot}`;
-  const submitBtn = document.getElementById('btn-submit-save-ptz-preset');
-  if (submitBtn) submitBtn.textContent = 'Rename';
-  if (el.inputPtzPresetName) el.inputPtzPresetName.value = preset.name || '';
+  if (el.btnSubmitSavePtzPreset) el.btnSubmitSavePtzPreset.style.display = 'none';
+  if (el.btnHwRenameTemp) el.btnHwRenameTemp.style.display = '';
+  if (el.btnHwRenameOnvif) el.btnHwRenameOnvif.style.display = '';
+  if (el.inputPtzPresetName) el.inputPtzPresetName.value = getHwPresetDisplayName(preset) || '';
   if (el.modalSavePtzPreset) {
     el.modalSavePtzPreset.classList.add('open');
     pushDialogBack('modal-save-ptz-preset', closeSavePtzPresetModal);
@@ -11043,8 +11230,12 @@ function openSavePtzPresetModal() {
   }
   const titleEl = el.modalSavePtzPreset?.querySelector('.dialog-title-blade');
   if (titleEl) titleEl.textContent = hw ? 'Save ONVIF Camera Preset' : 'Save PTZ Filter Preset';
-  const submitBtn = document.getElementById('btn-submit-save-ptz-preset');
-  if (submitBtn) submitBtn.textContent = hw ? 'Save Preset' : 'Save Filter';
+  if (el.btnHwRenameTemp) el.btnHwRenameTemp.style.display = 'none';
+  if (el.btnHwRenameOnvif) el.btnHwRenameOnvif.style.display = 'none';
+  if (el.btnSubmitSavePtzPreset) {
+    el.btnSubmitSavePtzPreset.style.display = '';
+    el.btnSubmitSavePtzPreset.textContent = hw ? 'Save Preset' : 'Save Filter';
+  }
 
   if (hw && el.inputPtzPresetSlot) {
     const occupiedSlots = new Set(

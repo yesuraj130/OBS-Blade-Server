@@ -1339,8 +1339,10 @@
               This creates a permanent Crop/Pad filter in OBS Studio under this source so you can toggle it anytime.
             </div>
           </div>
-          <div style="display: flex; gap: 8px; justify-content: flex-end;">
+          <div style="display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap;">
             <button id="btn-cancel-save-ptz-preset" type="button" class="btn-gray-secondary">Cancel</button>
+            <button id="btn-hw-rename-temp" type="button" class="btn-gray-secondary" style="display: none;">Rename Only (Temp)</button>
+            <button id="btn-hw-rename-onvif" type="button" class="btn-blue-primary" style="display: none;">Move, Rename &amp; Back</button>
             <button id="btn-submit-save-ptz-preset" type="submit" class="btn-blue-primary">Save Filter</button>
           </div>
         </form>
@@ -1354,7 +1356,6 @@
           <span id="hw-preset-sheet-title" class="hw-preset-sheet-title">Preset #1</span>
         </div>
         <div class="hw-preset-sheet-list">
-          <button id="btn-hw-preset-act-call" type="button" class="hw-preset-sheet-btn primary">Call</button>
           <button id="btn-hw-preset-act-set" type="button" class="hw-preset-sheet-btn">Set to Current Position</button>
           <button id="btn-hw-preset-act-rename" type="button" class="hw-preset-sheet-btn">Rename</button>
           <button id="btn-hw-preset-act-delete" type="button" class="hw-preset-sheet-btn danger">Delete</button>

@@ -3174,6 +3174,19 @@ body {
   color: #7dd3fc;
 }
 
+.ptz-preset-temp-badge {
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  flex-shrink: 0;
+}
+
 .ptz-cal-dialog {
   max-width: 440px;
 }
