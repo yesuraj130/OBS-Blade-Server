@@ -398,6 +398,9 @@ const el = {
   ptzCalPctText: document.getElementById('ptz-cal-pct-text'),
   ptzCalSummary: document.getElementById('ptz-cal-summary'),
   ptzCalError: document.getElementById('ptz-cal-error'),
+  ptzCalRemoteBanner: document.getElementById('ptz-cal-remote-banner'),
+  ptzCalRemoteText: document.getElementById('ptz-cal-remote-text'),
+  btnPtzCalRemoteCancel: document.getElementById('btn-ptz-cal-remote-cancel'),
   btnPtzCalDelete: document.getElementById('btn-ptz-cal-delete'),
   btnPtzCalCancel: document.getElementById('btn-ptz-cal-cancel'),
   btnPtzCalStart: document.getElementById('btn-ptz-cal-start'),
@@ -1349,6 +1352,10 @@ function setupObsEvents() {
   state.obs.on('VendorEvent', (data) => {
     handleObsPtzVendorEvent(data);
     handleObsGstreamerVendorEvent(data);
+  });
+
+  state.obs.on('CustomEvent', (data) => {
+    handleObsPtzCalCustomEvent(data);
   });
 }
 
@@ -3231,9 +3238,27 @@ function setupEventListeners() {
       }
     });
   }
+  if (el.btnPtzCalRemoteCancel) {
+    el.btnPtzCalRemoteCancel.addEventListener('click', (e) => {
+      e.preventDefault();
+      requestRemotePtzCalCancel();
+    });
+  }
   if (el.btnPtzCalStart) {
     el.btnPtzCalStart.addEventListener('click', (e) => {
       e.preventDefault();
+      if (ptzCalRuntime.running) return;
+      if (!ptzCalRuntime.startConfirmArmed) {
+        ptzCalRuntime.startConfirmArmed = true;
+        ptzCalRuntime.startConfirmPrevText = el.btnPtzCalStart.textContent || 'Start Calibration';
+        el.btnPtzCalStart.textContent = 'Confirm Start (Up to 10 min)';
+        if (ptzCalRuntime.startConfirmTimer) clearTimeout(ptzCalRuntime.startConfirmTimer);
+        ptzCalRuntime.startConfirmTimer = setTimeout(() => {
+          resetPtzCalStartConfirm();
+        }, 6000);
+        return;
+      }
+      resetPtzCalStartConfirm();
       runObsPtzCalibration();
     });
   }
@@ -7645,6 +7670,7 @@ function sendHwPtzVelocity(pan, tilt, zoom, force = false) {
   if (isStop) {
     obsPtzState.stopGeneration += 1;
   } else {
+    notifyPtzUserActionBroadcast(obsPtzState.activeDeviceId);
     startHwPreviewPolling();
   }
 
@@ -7689,6 +7715,7 @@ async function stopHwPtzMovement() {
 
 async function triggerHwPtzHome() {
   if (!obsPtzState.available || !obsPtzState.activeDeviceId) return;
+  notifyPtzUserActionBroadcast(obsPtzState.activeDeviceId, true);
   startHwPreviewPolling();
   try {
     await callObsPtzVendorFallback('homeReqName', ['ptz_home', 'ptz_move_home', 'home'], buildHwDevicePayload(obsPtzState.activeDeviceId));
@@ -7716,6 +7743,7 @@ async function triggerHwPtzAutoFocus() {
 
 async function moveHwPtzAbsZoom(zoomVal) {
   if (!obsPtzState.available || !obsPtzState.activeDeviceId) return;
+  notifyPtzUserActionBroadcast(obsPtzState.activeDeviceId, true);
   startHwPreviewPolling();
   try {
     await callObsPtzVendorFallback(
@@ -7777,9 +7805,25 @@ function clearHwAbsPreviewTransform() {
   el.ptzLiveImg.style.transform = '';
 }
 
+const PTZ_CAL_CLIENT_ID = `ptz-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const PTZ_CAL_EVENT_PREFIX = 'obs_blade_ptz_';
+const PTZ_CAL_EXTERNAL_POS_THRESHOLD = 0.08;
+let ptzCalLastUserActionBroadcastAt = 0;
+
 const ptzCalRuntime = {
   running: false,
   cancelRequested: false,
+  cancelReason: '',
+  skipReturnToStart: false,
+  lastExpectedPos: null,
+  hasExpectedPos: false,
+  lastPhase: '',
+  lastPct: 0,
+  lastBroadcastAt: 0,
+  heartbeatTimer: null,
+  startConfirmArmed: false,
+  startConfirmTimer: null,
+  startConfirmPrevText: 'Start Calibration',
   pendingResult: null,
   deviceId: '',
   sourceName: '',
@@ -7788,6 +7832,171 @@ const ptzCalRuntime = {
   scaleCanvas: null,
   scaleCtx: null,
 };
+
+const ptzCalRemote = {
+  running: false,
+  deviceId: '',
+  sourceName: '',
+  phase: '',
+  pct: 0,
+  senderId: '',
+  lastSeenAt: 0,
+  expireTimer: null,
+};
+
+function resetPtzCalStartConfirm() {
+  if (ptzCalRuntime.startConfirmTimer) {
+    clearTimeout(ptzCalRuntime.startConfirmTimer);
+    ptzCalRuntime.startConfirmTimer = null;
+  }
+  if (ptzCalRuntime.startConfirmArmed) {
+    ptzCalRuntime.startConfirmArmed = false;
+    if (el.btnPtzCalStart && !ptzCalRuntime.running) {
+      el.btnPtzCalStart.textContent = ptzCalRuntime.startConfirmPrevText || 'Start Calibration';
+    }
+  }
+}
+
+function broadcastPtzCalEvent(eventData) {
+  if (state.obsStatus !== 'connected' || !state.obs?.identified) return;
+  try {
+    state.obs.call('BroadcastCustomEvent', { eventData }).catch(() => {});
+  } catch (_) {}
+}
+
+function notifyPtzUserActionBroadcast(deviceId, force = false) {
+  if (!deviceId) return;
+  if (ptzCalRuntime.running) {
+    ptzCalRuntime.cancelRequested = true;
+    ptzCalRuntime.cancelReason = 'external_user';
+    ptzCalRuntime.skipReturnToStart = true;
+    return;
+  }
+  const now = Date.now();
+  if (!force && now - ptzCalLastUserActionBroadcastAt < 400) return;
+  ptzCalLastUserActionBroadcastAt = now;
+  broadcastPtzCalEvent({
+    type: `${PTZ_CAL_EVENT_PREFIX}user_action`,
+    deviceId,
+    senderId: PTZ_CAL_CLIENT_ID,
+    ts: now,
+  });
+}
+
+function updateRemotePtzCalBanner() {
+  if (!el.ptzCalRemoteBanner) return;
+  const active = ptzCalRemote.running && !ptzCalRuntime.running && Date.now() - ptzCalRemote.lastSeenAt < 10000;
+  if (!active) {
+    el.ptzCalRemoteBanner.style.display = 'none';
+    return;
+  }
+  const pctText = Number.isFinite(ptzCalRemote.pct) ? ` ${Math.round(ptzCalRemote.pct)}%` : '';
+  const phaseText = ptzCalRemote.phase ? ` — ${ptzCalRemote.phase}` : '';
+  if (el.ptzCalRemoteText) {
+    el.ptzCalRemoteText.textContent = `Calibration running on another device (${pctText.trim() || 'active'})${phaseText}`;
+  }
+  el.ptzCalRemoteBanner.style.display = 'flex';
+}
+
+function requestRemotePtzCalCancel() {
+  const targetDevice = ptzCalRemote.deviceId || obsPtzState.activeDeviceId;
+  if (!targetDevice) return;
+  broadcastPtzCalEvent({
+    type: `${PTZ_CAL_EVENT_PREFIX}cal_cancel`,
+    deviceId: targetDevice,
+    senderId: PTZ_CAL_CLIENT_ID,
+    ts: Date.now(),
+  });
+  showPtzBanner('Sent cancel request to running calibration', false);
+}
+
+function broadcastPtzCalState(running) {
+  const now = Date.now();
+  ptzCalRuntime.lastBroadcastAt = now;
+  broadcastPtzCalEvent({
+    type: `${PTZ_CAL_EVENT_PREFIX}cal_state`,
+    running: !!running,
+    deviceId: ptzCalRuntime.deviceId || obsPtzState.activeDeviceId || '',
+    sourceName: ptzCalRuntime.sourceName || activePtzSession?.sourceName || '',
+    phase: ptzCalRuntime.lastPhase || '',
+    pct: ptzCalRuntime.lastPct || 0,
+    senderId: PTZ_CAL_CLIENT_ID,
+    ts: now,
+  });
+}
+
+function handleObsPtzCalCustomEvent(data) {
+  const ev = data?.eventData;
+  if (!ev || typeof ev !== 'object' || typeof ev.type !== 'string') return;
+  if (!ev.type.startsWith(PTZ_CAL_EVENT_PREFIX)) return;
+  if (ev.senderId === PTZ_CAL_CLIENT_ID) return;
+
+  if (ev.type === `${PTZ_CAL_EVENT_PREFIX}cal_state`) {
+    if (ev.running) {
+      ptzCalRemote.running = true;
+      ptzCalRemote.deviceId = ev.deviceId || '';
+      ptzCalRemote.sourceName = ev.sourceName || '';
+      ptzCalRemote.phase = ev.phase || '';
+      ptzCalRemote.pct = Number(ev.pct) || 0;
+      ptzCalRemote.senderId = ev.senderId || '';
+      ptzCalRemote.lastSeenAt = Date.now();
+      if (ptzCalRemote.expireTimer) clearTimeout(ptzCalRemote.expireTimer);
+      ptzCalRemote.expireTimer = setTimeout(() => {
+        ptzCalRemote.running = false;
+        updateRemotePtzCalBanner();
+      }, 10000);
+    } else {
+      ptzCalRemote.running = false;
+      if (ptzCalRemote.expireTimer) {
+        clearTimeout(ptzCalRemote.expireTimer);
+        ptzCalRemote.expireTimer = null;
+      }
+    }
+    updateRemotePtzCalBanner();
+    return;
+  }
+
+  if (ev.type === `${PTZ_CAL_EVENT_PREFIX}cal_cancel`) {
+    if (ptzCalRuntime.running && (!ev.deviceId || ev.deviceId === ptzCalRuntime.deviceId)) {
+      ptzCalRuntime.cancelRequested = true;
+      ptzCalRuntime.cancelReason = 'remote_cancel';
+      ptzCalRuntime.skipReturnToStart = false;
+      setPtzCalUiProgress('Canceled from another device. Returning camera...', ptzCalRuntime.lastPct || 99);
+    }
+    return;
+  }
+
+  if (ev.type === `${PTZ_CAL_EVENT_PREFIX}user_action`) {
+    if (ptzCalRuntime.running && (!ev.deviceId || ev.deviceId === ptzCalRuntime.deviceId)) {
+      ptzCalRuntime.cancelRequested = true;
+      ptzCalRuntime.cancelReason = 'external_user';
+      ptzCalRuntime.skipReturnToStart = true;
+      setPtzCalUiProgress('Another device took control — stopping...', ptzCalRuntime.lastPct || 99);
+    }
+  }
+}
+
+async function checkExternalPtzMoveBeforeStep() {
+  if (ptzCalRuntime.cancelRequested) throw new Error('__CAL_CANCELED__');
+  if (!ptzCalRuntime.hasExpectedPos || !ptzCalRuntime.lastExpectedPos) return;
+  await fetchHwPtzState().catch(() => {});
+  if (ptzCalRuntime.cancelRequested) throw new Error('__CAL_CANCELED__');
+  const exp = ptzCalRuntime.lastExpectedPos;
+  const cur = obsPtzState.position;
+  const dp = Math.abs((Number(cur.pan) || 0) - (Number(exp.pan) || 0));
+  const dt = Math.abs((Number(cur.tilt) || 0) - (Number(exp.tilt) || 0));
+  const dz = Math.abs((Number(cur.zoom) || 0) - (Number(exp.zoom) || 0));
+  if (
+    dp > PTZ_CAL_EXTERNAL_POS_THRESHOLD ||
+    dt > PTZ_CAL_EXTERNAL_POS_THRESHOLD ||
+    dz > PTZ_CAL_EXTERNAL_POS_THRESHOLD
+  ) {
+    ptzCalRuntime.cancelRequested = true;
+    ptzCalRuntime.cancelReason = 'external_move';
+    ptzCalRuntime.skipReturnToStart = true;
+    throw new Error('__CAL_CANCELED__');
+  }
+}
 
 function getActiveHwCalibration() {
   const id = obsPtzState.activeDeviceId;
@@ -7950,6 +8159,7 @@ async function flushHwAbsMoveQueue() {
       const next = obsPtzState.calAbsPending;
       obsPtzState.calAbsPending = null;
       obsPtzState.calAbsLastSentAt = Date.now();
+      notifyPtzUserActionBroadcast(obsPtzState.activeDeviceId);
       startHwPreviewPolling();
       await callObsPtzVendorFallback(
         'absReqName',
@@ -7986,6 +8196,7 @@ async function commitHwAbsPreviewGesture() {
   }
 
   const gen = ++obsPtzState.absPreviewGen;
+  notifyPtzUserActionBroadcast(obsPtzState.activeDeviceId, true);
   try {
     await callObsPtzVendorFallback(
       'absReqName',
@@ -8319,6 +8530,7 @@ function estimateCalZoomScale(ref, cur) {
 }
 
 async function calMoveAbsAndWait(sourceName, target, startTimeMs, minWaitMs = 350, maxWaitMs = 4500) {
+  await checkExternalPtzMoveBeforeStep();
   const payload = {};
   if (typeof target.pan === 'number') payload.pan = Math.max(-1, Math.min(1, Number(target.pan.toFixed(5))));
   if (typeof target.tilt === 'number') payload.tilt = Math.max(-1, Math.min(1, Number(target.tilt.toFixed(5))));
@@ -8330,7 +8542,7 @@ async function calMoveAbsAndWait(sourceName, target, startTimeMs, minWaitMs = 35
     ['ptz_move_abs', 'ptz_set_position'],
     buildHwDevicePayload(obsPtzState.activeDeviceId, payload)
   );
-  await calSleep(minWaitMs);
+  await calSleepCancelable(minWaitMs);
 
   let prev = await grabCalGrayFrame(sourceName, 320);
   let stableCount = 0;
@@ -8351,6 +8563,12 @@ async function calMoveAbsAndWait(sourceName, target, startTimeMs, minWaitMs = 35
     }
   }
   await fetchHwPtzState().catch(() => {});
+  ptzCalRuntime.lastExpectedPos = {
+    pan: Number(obsPtzState.position.pan) || 0,
+    tilt: Number(obsPtzState.position.tilt) || 0,
+    zoom: Number(obsPtzState.position.zoom) || 0,
+  };
+  ptzCalRuntime.hasExpectedPos = true;
   return {
     frame: lastFrame,
     settleMs: Date.now() - t0,
@@ -8364,6 +8582,11 @@ function setPtzCalUiProgress(phase, pct) {
   const p = Math.max(0, Math.min(100, Math.round(pct)));
   if (el.ptzCalPctText) el.ptzCalPctText.textContent = `${p}%`;
   if (el.ptzCalProgressFill) el.ptzCalProgressFill.style.width = `${p}%`;
+  ptzCalRuntime.lastPhase = phase;
+  ptzCalRuntime.lastPct = p;
+  if (ptzCalRuntime.running && Date.now() - ptzCalRuntime.lastBroadcastAt >= 1000) {
+    broadcastPtzCalState(true);
+  }
 }
 
 async function calSleepCancelable(ms) {
@@ -8393,6 +8616,7 @@ async function calSendVelStop(deviceId) {
 }
 
 async function calPulseVelAndWait(sourceName, deviceId, vel, durationMs, startTimeMs, maxBudgetMs, minSettleWaitMs = 280, maxSettleMs = 4000) {
+  await checkExternalPtzMoveBeforeStep();
   const payload = {
     pan: Math.max(-1, Math.min(1, Number((vel.pan || 0).toFixed(3)))),
     tilt: Math.max(-1, Math.min(1, Number((vel.tilt || 0).toFixed(3)))),
@@ -8428,6 +8652,12 @@ async function calPulseVelAndWait(sourceName, deviceId, vel, durationMs, startTi
     }
   }
   await fetchHwPtzState().catch(() => {});
+  ptzCalRuntime.lastExpectedPos = {
+    pan: Number(obsPtzState.position.pan) || 0,
+    tilt: Number(obsPtzState.position.tilt) || 0,
+    zoom: Number(obsPtzState.position.zoom) || 0,
+  };
+  ptzCalRuntime.hasExpectedPos = true;
   return {
     frame: lastFrame,
     settleMs: Date.now() - tStop,
@@ -8498,6 +8728,7 @@ function renderPtzCalSummary(absCal, velCal, absErr = '', velErr = '') {
 
 function openPtzCalModal() {
   if (!el.modalPtzCalibrate || !activePtzSession?.sourceName || !obsPtzState.activeDeviceId) return;
+  resetPtzCalStartConfirm();
   ptzCalRuntime.pendingResult = null;
   if (el.ptzCalError) el.ptzCalError.style.display = 'none';
   if (el.ptzCalProgressWrap) el.ptzCalProgressWrap.style.display = 'none';
@@ -8523,8 +8754,11 @@ function openPtzCalModal() {
 }
 
 function closePtzCalModal() {
+  resetPtzCalStartConfirm();
   if (ptzCalRuntime.running) {
     ptzCalRuntime.cancelRequested = true;
+    ptzCalRuntime.cancelReason = 'manual';
+    ptzCalRuntime.skipReturnToStart = false;
   }
   if (el.modalPtzCalibrate) {
     el.modalPtzCalibrate.classList.remove('open');
@@ -8535,6 +8769,8 @@ function closePtzCalModal() {
 function cancelObsPtzCalibration() {
   if (!ptzCalRuntime.running) return;
   ptzCalRuntime.cancelRequested = true;
+  ptzCalRuntime.cancelReason = 'manual';
+  ptzCalRuntime.skipReturnToStart = false;
   setPtzCalUiProgress('Canceling and returning camera...', 99);
 }
 
@@ -8956,9 +9192,21 @@ async function runObsPtzCalibration() {
 
   ptzCalRuntime.running = true;
   ptzCalRuntime.cancelRequested = false;
+  ptzCalRuntime.cancelReason = '';
+  ptzCalRuntime.skipReturnToStart = false;
+  ptzCalRuntime.lastExpectedPos = null;
+  ptzCalRuntime.hasExpectedPos = false;
   ptzCalRuntime.pendingResult = null;
   ptzCalRuntime.deviceId = deviceId;
   ptzCalRuntime.sourceName = sourceName;
+  ptzCalRuntime.lastPhase = 'Starting calibration...';
+  ptzCalRuntime.lastPct = 2;
+  if (ptzCalRuntime.heartbeatTimer) clearInterval(ptzCalRuntime.heartbeatTimer);
+  ptzCalRuntime.heartbeatTimer = setInterval(() => {
+    if (ptzCalRuntime.running) broadcastPtzCalState(true);
+  }, 2500);
+  broadcastPtzCalState(true);
+  updateRemotePtzCalBanner();
 
   if (el.ptzCalError) el.ptzCalError.style.display = 'none';
   if (el.ptzCalSummary) el.ptzCalSummary.style.display = 'none';
@@ -8986,6 +9234,8 @@ async function runObsPtzCalibration() {
       tilt: Number(obsPtzState.position.tilt) || 0,
       zoom: Number(obsPtzState.position.zoom) || 0,
     };
+    ptzCalRuntime.lastExpectedPos = { ...startPos };
+    ptzCalRuntime.hasExpectedPos = true;
 
     // Phase 1: Absolute (ptz_move_abs) calibration (up to 5 min)
     const absStart = Date.now();
@@ -9029,7 +9279,15 @@ async function runObsPtzCalibration() {
   } catch (err) {
     if (err?.message === '__CAL_CANCELED__') {
       if (el.ptzCalError) {
-        el.ptzCalError.textContent = 'Calibration canceled. Camera returned to start.';
+        const reason = ptzCalRuntime.cancelReason;
+        el.ptzCalError.textContent =
+          reason === 'external_user'
+            ? 'Calibration canceled: another device took control.'
+            : reason === 'external_move'
+              ? 'Calibration canceled: camera moved externally.'
+              : reason === 'remote_cancel'
+                ? 'Calibration canceled from another device. Camera returned to start.'
+                : 'Calibration canceled. Camera returned to start.';
         el.ptzCalError.style.display = 'block';
       }
     } else if (el.ptzCalError) {
@@ -9042,18 +9300,28 @@ async function runObsPtzCalibration() {
     }
     if (el.btnPtzCalCancel) el.btnPtzCalCancel.textContent = 'Close';
   } finally {
-    await calSendVelStop(deviceId);
-    if (absResult?.supportsAbs) {
-      try {
-        await callObsPtzVendorFallback(
-          'absReqName',
-          ['ptz_move_abs', 'ptz_set_position'],
-          buildHwDevicePayload(deviceId, startPos)
-        );
-      } catch (_) {}
+    if (ptzCalRuntime.heartbeatTimer) {
+      clearInterval(ptzCalRuntime.heartbeatTimer);
+      ptzCalRuntime.heartbeatTimer = null;
+    }
+    if (!ptzCalRuntime.skipReturnToStart) {
+      await calSendVelStop(deviceId);
+      if (absResult?.supportsAbs) {
+        try {
+          await callObsPtzVendorFallback(
+            'absReqName',
+            ['ptz_move_abs', 'ptz_set_position'],
+            buildHwDevicePayload(deviceId, startPos)
+          );
+        } catch (_) {}
+      }
     }
     ptzCalRuntime.running = false;
     ptzCalRuntime.cancelRequested = false;
+    ptzCalRuntime.hasExpectedPos = false;
+    ptzCalRuntime.lastExpectedPos = null;
+    broadcastPtzCalState(false);
+    updateRemotePtzCalBanner();
     fetchPtzPreviewFrame(sourceName, true, { width: 1280, skipCache: false });
     fetchHwPtzState().catch(() => {});
   }
@@ -9421,6 +9689,7 @@ async function setHwPtzPresetPosition(preset) {
 
 async function recallHwPtzPreset(preset) {
   if (!obsPtzState.available || !obsPtzState.activeDeviceId || !preset) return;
+  notifyPtzUserActionBroadcast(obsPtzState.activeDeviceId, true);
   obsPtzState.activePresetId = preset.id;
   renderHwPtzPresetsList();
   startHwPreviewPolling();

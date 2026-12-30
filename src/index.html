@@ -1173,6 +1173,10 @@
 
         <!-- Notification Banner -->
         <div id="ptz-status-banner" class="properties-status-banner" style="display: none;"></div>
+        <div id="ptz-cal-remote-banner" class="ptz-cal-remote-banner" style="display: none;">
+          <span id="ptz-cal-remote-text">Calibration running on another device...</span>
+          <button id="btn-ptz-cal-remote-cancel" type="button" class="ptz-cal-remote-cancel-btn">Cancel</button>
+        </div>
 
         <!-- 1. Top Section: Clean Live Video Preview with Gesture Touch Surface -->
         <div id="ptz-gesture-viewport" class="ptz-gesture-viewport" title="Drag to Pan • Pinch or Wheel to Zoom">
@@ -1367,8 +1371,11 @@
         </div>
         <div class="ptz-cal-body">
           <p id="ptz-cal-desc" class="ptz-cal-desc">
-            Runs locally over OBS WebSocket (no internet needed). Runs Absolute (<code>ptz_move_abs</code>) and Velocity (<code>ptz_move</code>) calibration one by one (up to 5 min each) and saves them to separate OBS slots. Point the camera at a still scene with sharp details near the center. It returns to the starting position when finished.
+            Runs locally over OBS WebSocket (no internet needed). Runs Absolute (<code>ptz_move_abs</code>) and Velocity (<code>ptz_move</code>) calibration one by one and saves them to separate OBS slots. Point the camera at a still scene with sharp details near the center.
           </p>
+          <div class="ptz-cal-time-warning">
+            Takes <strong>up to 10 minutes total</strong> (up to 5 min each). Moving the camera from another device or controller automatically cancels calibration without fighting you.
+          </div>
 
           <div id="ptz-cal-progress-wrap" class="ptz-cal-progress-wrap" style="display: none;">
             <div class="ptz-cal-progress-bar">
