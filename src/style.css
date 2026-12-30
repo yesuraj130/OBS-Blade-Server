@@ -3154,6 +3154,117 @@ body {
   color: #cbd5e1;
 }
 
+/* ONVIF PTZ Auto-Calibration */
+.btn-ptz-cal-trigger {
+  background: #141c2c;
+  border: 1px solid #26344d;
+  color: #cbd5e1;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-ptz-cal-trigger.calibrated {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(14, 165, 233, 0.14);
+  color: #7dd3fc;
+}
+
+.ptz-cal-dialog {
+  max-width: 440px;
+}
+
+.ptz-cal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.ptz-cal-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #94a3b8;
+}
+
+.ptz-cal-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ptz-cal-progress-bar {
+  width: 100%;
+  height: 8px;
+  background: #0f1726;
+  border: 1px solid #223047;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.ptz-cal-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+  transition: width 0.2s ease;
+}
+
+.ptz-cal-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.ptz-cal-summary {
+  background: #090e18;
+  border: 1px solid #1d293e;
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ptz-cal-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ptz-cal-row-label {
+  color: #94a3b8;
+}
+
+.ptz-cal-row-val {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  color: #7dd3fc;
+  text-align: right;
+}
+
+.ptz-cal-footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.ptz-cal-btn-danger {
+  margin-right: auto;
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
 /* Quick Text Editor & Media Playback Controls */
 .quick-text-textarea {
   width: 100%;

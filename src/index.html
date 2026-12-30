@@ -1165,6 +1165,7 @@
           </div>
           <div id="ptz-hw-device-wrap" class="ptz-hw-device-wrap" style="display: none;">
             <select id="select-ptz-hw-device" class="select-blade ptz-hw-select" title="Select obs-ptz camera"></select>
+            <button id="btn-ptz-hw-calibrate" type="button" class="btn-ptz-cal-trigger" title="Auto-Calibrate ONVIF PTZ">Calibrate</button>
             <span id="ptz-hw-status-badge" class="ptz-hw-status-badge">Ready</span>
           </div>
         </div>
@@ -1354,6 +1355,39 @@
           <button id="btn-hw-preset-act-delete" type="button" class="hw-preset-sheet-btn danger">Delete</button>
         </div>
         <button id="btn-hw-preset-act-cancel" type="button" class="hw-preset-sheet-btn cancel">Cancel</button>
+      </div>
+    </div>
+
+    <!-- 14c. ONVIF PTZ Auto-Calibration Modal -->
+    <div id="modal-ptz-calibrate" class="blade-dialog-overlay">
+      <div class="blade-dialog-content blade-dialog-compact ptz-cal-dialog">
+        <div class="dialog-header-blade">
+          <span id="ptz-cal-modal-title" class="dialog-title-blade">ONVIF PTZ Calibration</span>
+        </div>
+        <div class="ptz-cal-body">
+          <p id="ptz-cal-desc" class="ptz-cal-desc">
+            Runs locally over OBS WebSocket (no internet needed, up to 5 min). Point the camera at a still scene with sharp details near the center. It returns to the starting position when finished.
+          </p>
+
+          <div id="ptz-cal-progress-wrap" class="ptz-cal-progress-wrap" style="display: none;">
+            <div class="ptz-cal-progress-bar">
+              <div id="ptz-cal-progress-fill" class="ptz-cal-progress-fill" style="width: 0%;"></div>
+            </div>
+            <div class="ptz-cal-progress-meta">
+              <span id="ptz-cal-phase-text">Preparing...</span>
+              <span id="ptz-cal-pct-text">0%</span>
+            </div>
+          </div>
+
+          <div id="ptz-cal-summary" class="ptz-cal-summary" style="display: none;"></div>
+          <div id="ptz-cal-error" class="properties-status-banner error" style="display: none;"></div>
+        </div>
+        <div class="ptz-cal-footer">
+          <button id="btn-ptz-cal-delete" type="button" class="btn-gray-secondary ptz-cal-btn-danger" style="display: none;">Delete Saved</button>
+          <button id="btn-ptz-cal-cancel" type="button" class="btn-gray-secondary">Close</button>
+          <button id="btn-ptz-cal-start" type="button" class="btn-blue-primary">Start Calibration</button>
+          <button id="btn-ptz-cal-save" type="button" class="btn-blue-primary" style="display: none;">Save to OBS</button>
+        </div>
       </div>
     </div>
 
